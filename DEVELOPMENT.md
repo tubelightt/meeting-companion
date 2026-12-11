@@ -25,11 +25,19 @@ Read this before changing any code. The goal: a small app that anyone can open, 
 | Part | Where | Runs |
 |---|---|---|
 | Server: transcription, files, API | `app/server.py` | Docker |
-| Page: recorder, library, player | `app/static/` | Browser |
+| Page: recorder, library, player | `app/static/` (`index.html`, `app.css`, `app.js`) | Browser |
 | Audio Bridge: records laptop sound | `bridge/audio_bridge.py` | Windows (`audio-bridge.bat`) |
 
-Each feature lives in its own clearly marked section, so new features (like AI summaries later)
+`server.py` and `app.js` are split into numbered sections (listed at the top of each file).
+Each feature lives in its own section, so new features (like AI summaries later)
 are added as a new section instead of rewriting existing code.
+
+How a recording flows: the page creates a session (`POST /api/session`); audio arrives on `/ws/audio`
+from the Audio Bridge (or from the page when sharing a tab); the page follows along on `/ws/events`.
+The server owns the recording, so the page can close without stopping it.
+
+Transcript files are plain text, one line per sentence: `[HH:MM:SS] text`, plus `>> NOTE: ...` and
+`>> BOOKMARK` lines. Audio for `name.txt` is `recordings/name.ogg`.
 
 ## Before saving a version
 1. Run the tests: `docker compose exec meeting-companion python -m unittest discover tests`

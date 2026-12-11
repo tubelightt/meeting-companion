@@ -1,63 +1,83 @@
 # Meeting Companion
 
-A local, offline transcriber for meetings and videos, in English and Hindi (Hinglish works too).
-It works like Win+H, but it listens to what your **screen is playing**. It runs in Docker and you use it from your browser.
+A local, offline transcriber for meetings, webinars and videos, in English and Hindi (Hinglish works too).
+It records what your laptop plays, writes it down with timestamps, and keeps the audio so you can listen back.
+It runs in Docker and you use it in your browser. Nothing leaves your laptop.
 
-## Run it
+## Start it
 
-```
-cd meeting-companion
-docker compose up -d --build
-```
+1. Open **Docker Desktop** and wait until it's running.
+2. In a terminal, in this folder:
+   ```
+   docker compose up -d --build
+   ```
+3. Open **http://localhost:8000** in Chrome, Edge or Brave.
+4. The first time only: double-click **`audio-bridge.bat`**. It sets up the Audio Bridge (needs Python from
+   python.org) and lets the page start it by itself from then on.
 
-Open **http://localhost:8000** in **Chrome or Edge**.
+The first recording downloads the speech model once (about 1.5 GB for *Balanced*). After that it works offline.
 
-> The first time you press Start, it downloads the model once (about 1.5 GB for *medium*) into the `models` folder.
-> After that it works with no internet.
+## Record a meeting
 
-## Use it
+1. Type a meeting name (optional), pick the language, and leave the source on **Laptop audio**.
+2. Press **Start recording**. If the browser asks to open the Audio Bridge, click **Open**.
+3. The step tracker shows what's happening: audio, model download/loading, recording, saving.
+   Text appears in chunks every 15 to 25 seconds.
+4. While recording you can:
+   - press **★ Bookmark** to mark an important moment,
+   - type a **note** and press Enter (it appears in the transcript in italics),
+   - switch the **audio device** next to "From". If you plug in headphones, the app asks whether to switch.
+5. Press **Stop**, then click again to confirm. Wait until it says **Saved**.
 
-1. Double-click **`audio-bridge.bat`** and keep its window open (the first run takes a minute to set up; it needs
-   Python from python.org). It records whatever your laptop plays, straight from Windows, so no screen sharing is needed
-   and presenting in Meet/Teams/Zoom doesn't interfere.
-2. Optionally, type a meeting name and pick a model and language. Leave the source on **Laptop audio**.
-3. Tick **Include my mic** if you want your own voice in the transcript too. Use headphones to avoid echo.
-4. Click **Start**.
+With **Laptop audio** you can close or reload the page while recording: the recording keeps going.
+With **Share a tab**, keep the page open.
 
-Plug in headphones *before* clicking Start: the bridge records the output device that is the default at that moment.
+## Read, listen, organise
 
-**Without the bridge:** set the source to **Share a tab / screen**, click Start, pick the meeting **tab** and tick
-**"Also share tab audio"**. Edge's compact share prompt (the "Allow localhost:8000 to see your screen?" box) has no
-audio option, so this only works with the tab picker. That's why the bridge is the recommended way.
+- Click a transcript in the sidebar to read it. The **player** at the bottom plays the meeting audio;
+  click any sentence or timestamp to jump there. Bookmarks and notes show as marks on the audio bar.
+- `unclear · check audio` chips and dotted-underlined words mark places the model wasn't sure about.
+  Click them to listen, then fix them with **Edit** (the first version is always kept as a backup).
+- **Share & export**: copy, Markdown, Obsidian, Notion, or a copy ready to paste into an AI chat for a summary.
+- **Folders**: create one in the sidebar and drag transcripts into it.
+- **Search** looks through titles and the text of every transcript.
+- **Delete** moves a transcript to the **Trash**, where it stays 10 days before it's removed for good.
+- **Import a file** transcribes an audio or video file you already have (up to 2 GB).
+- **Storage** shows the space used and lets you delete speech models you don't use.
 
-Then:
-- Text appears in chunks of about 15–25 seconds (grouping sentences makes transcription about 5× faster on CPU).
-- Click **Stop**. The transcript is saved as a `.txt` file in the `transcripts` folder and listed on the right side of the page.
-
-## Options
+## Settings
 
 | Setting | Choices |
 |---|---|
-| Model | **Small**: fastest. **Medium**: default, good balance. **Turbo**: most accurate, slower on CPU |
-| Language | **Auto**: picks Hindi or English per sentence. **Hindi**. **English**. **Translate all to English** |
+| Accuracy | **Fast**: quickest. **Balanced**: default. **Most accurate**: slower on CPU |
+| Language | **English**, **Hindi + English (auto)**, **Hindi**, **Translate everything to English** |
 
-If you see "N pending" growing during a meeting, your CPU can't keep up with that model. Switch to **Small** for the next meeting.
-Hindi comes out in Devanagari script. If a meeting is mostly English with some Hindi words, choose **English** to get it all in Roman script.
+If "transcribing N chunks" keeps growing during a meeting, your computer can't keep up with that model:
+choose **Fast** next time. Change the defaults in `docker-compose.yml` (`WHISPER_MODEL`, `PAUSE_MS`, `MIN_UTTER_S`).
+
+## Where things are kept
+
+| Folder | What | Size |
+|---|---|---|
+| `transcripts/` | Transcripts (.txt), folders, trash | about 60 KB per hour |
+| `recordings/` | Meeting audio (.ogg) | about 9 MB per hour |
+| `models/` | Speech models | 0.5 to 1.6 GB each |
+
+## Update, stop, start
+
+```
+docker compose up -d --build && docker image prune -f   # update (the prune removes the old build)
+docker compose down                                      # stop
+docker compose up -d                                     # start again
+```
 
 ## Troubleshooting
 
-- **Build fails with `additional privileges requested: pass "--allow=fs.read=..."`** (Windows): the folder path was typed
-  with different letter case than it really has (e.g. `cd c:\users\...`). Open a new terminal and `cd` with the exact
-  path, e.g. `cd C:\Users\<you>\Downloads\meeting-companion`, then run the command again.
+- **The page doesn't load:** Docker Desktop isn't running. Open it and wait a minute.
+- **"Audio Bridge didn't start":** double-click `audio-bridge.bat` once, then press Start again.
+- **No sound captured:** plug in headphones *before* starting, or switch the device next to "From".
+- **Build fails with `additional privileges requested`** (Windows): `cd` into the folder with its exact
+  letter case, e.g. `cd C:\Users\<you>\Downloads\meeting-companion`, and run the command again.
 - **Container keeps restarting:** run `docker logs meeting-companion` to see why.
-- **"Translate all to English" with Turbo:** the Turbo model wasn't trained to translate. Use Medium for translation.
 
-## Stop / start later
-
-```
-docker compose down      # stop
-docker compose up -d     # start again (model already downloaded)
-```
-
-Change the default model or the pause length in `docker-compose.yml` (`WHISPER_MODEL`, `PAUSE_MS`, `MIN_UTTER_S`).
-Everything stays on your laptop. The page is only reachable at 127.0.0.1.
+For changing the code, see [DEVELOPMENT.md](DEVELOPMENT.md).
