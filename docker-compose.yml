@@ -1,0 +1,13 @@
+services:
+  meeting-companion:
+    build: .
+    container_name: meeting-companion
+    ports:
+      - "127.0.0.1:8000:8000"     # only reachable from your own laptop
+    environment:
+      - WHISPER_MODEL=medium      # default: small | medium | large-v3-turbo
+      - PAUSE_MS=700              # pause (ms) that ends a sentence
+    volumes:
+      - ./models:/models                    # model downloaded once, kept here
+      - ./transcripts:/data/transcripts     # your saved .txt transcripts
+    restart: unless-stopped

@@ -1,0 +1,6 @@
+models
+transcripts
+bridge
+.bridge-venv
+*.bat
+README.md

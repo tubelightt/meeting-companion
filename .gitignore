@@ -1,0 +1,12 @@
+# Personal meeting content stays on this laptop only - never upload it.
+transcripts/
+recordings/
+
+# Large or rebuilt-automatically files
+models/
+.bridge-venv/
+__pycache__/
+*.pyc
+
+# Secrets, if any are ever added
+.env

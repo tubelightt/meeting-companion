@@ -1,0 +1,41 @@
+# Development rules
+
+Read this before changing any code. The goal: a small app that anyone can open, understand and change safely.
+
+## Keep it simple
+- Use the simplest thing that works. One clear way to do each job.
+- No new libraries unless Python's standard library, the browser, or a library we already use can't do it.
+  Ask before adding one, and write down why in this file.
+- Short functions with plain names. A comment explains **why** whenever the code isn't obvious.
+- No frameworks or build steps for the page: plain HTML, CSS and JavaScript in `app/static/`.
+
+## Never put the live transcript at risk
+- Nothing may slow down live transcription. Heavy work (cleanup, exports, future AI features) runs only
+  after Stop, or when the user clicks a button.
+- Never rebuild the container or restart the Audio Bridge while a recording is running.
+- Every automatic feature also has a manual way to do it.
+
+## Local and private
+- Everything runs on this laptop. The page is only reachable at `127.0.0.1`.
+- The only internet use is the one-time model download, plus share buttons the user clicks themselves.
+- The app only reads and writes its own folders (`transcripts/`, `recordings/`, `models/`).
+- Transcripts and recordings are never committed to git (see `.gitignore`).
+
+## Structure
+| Part | Where | Runs |
+|---|---|---|
+| Server: transcription, files, API | `app/server.py` | Docker |
+| Page: recorder, library, player | `app/static/` | Browser |
+| Audio Bridge: records laptop sound | `bridge/audio_bridge.py` | Windows (`audio-bridge.bat`) |
+
+Each feature lives in its own clearly marked section, so new features (like AI summaries later)
+are added as a new section instead of rewriting existing code.
+
+## Before saving a version
+1. Run the tests: `python -m unittest` (see `tests/`).
+2. Try the change in the real app.
+3. Commit with a short message saying what changed and why.
+
+## Planned for later (not in this version)
+AI summaries and questions, AI topic chapters, speaker labels, a native (non-Docker) app,
+auto-start when a meeting begins.

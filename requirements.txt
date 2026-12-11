@@ -1,0 +1,9 @@
+faster-whisper==1.1.1
+# faster-whisper 1.1.1 imports `requests` but does not declare it -> crash on startup.
+requests>=2.31,<3
+# huggingface_hub 1.x drops `requests`; faster-whisper's offline fallback relies on
+# catching requests.ConnectionError, so stay on 0.x to keep working without internet.
+huggingface_hub>=0.23,<1.0
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+numpy<2.3
