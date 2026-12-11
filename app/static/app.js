@@ -2,15 +2,19 @@
 
    Sections:
      1. Helpers
-     2. Transcript format     reading .txt transcripts, Markdown export
-     3. Status                server + Audio Bridge lights in the sidebar
-     4. Library               sidebar list, folders, drag and drop, search
-     5. Viewer                reading, editing, renaming, sharing a transcript
-     6. Player                audio player synced with the text
-     7. Recorder              live recording, bookmarks, notes, audio devices
-     8. Import                transcribe an audio or video file
-     9. Trash and Storage
-    10. Start-up
+     2. Themes                Tape deck, Windows 95, Windows 11, Paper; light or dark
+     3. Menus                 menu bar, right-click menus, the share menu
+     4. Transcript format     reading .txt transcripts, Markdown export
+     5. Status                status bar: app, Audio Bridge, memory
+     6. Library               sidebar list, folders, drag and drop (also onto Trash), search, file actions
+     7. Home
+     8. Viewer                reading, editing a transcript
+     9. Player                audio player synced with the text
+    10. Recorder              live recording, bookmarks, notes, audio devices
+    11. Import                transcribe an audio or video file
+    12. Trash
+    13. Monitor and Logs
+    14. Start-up
 */
 
 // =====================================================================
@@ -19,12 +23,14 @@
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const VERSION = '3.0';
 const LABEL = { 'small': 'Fast', 'medium': 'Balanced', 'large-v3-turbo': 'Most accurate' };
 const DESC = { 'small': 'Fast: quickest, misses more words', 'medium': 'Balanced (recommended)', 'large-v3-turbo': 'Most accurate: slowest' };
 const LANGS = [['en', 'English'], ['auto', 'Hindi + English (auto)'], ['hi', 'Hindi'], ['translate', 'Translate everything to English']];
 const BRIDGE = 'ws://127.0.0.1:8765/';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const icon = name => `<svg class="i"><use href="#i-${name}"/></svg>`;
 const size = b => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : b >= 1e6 ? Math.round(b / 1e6) + ' MB' : Math.round(b / 1e3) + ' KB';
 const pad = n => String(n).padStart(2, '0');
 const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
@@ -39,8 +45,15 @@ async function api(path, opts = {}) {
 }
 const getJSON = async path => (await api(path)).json();
 
+// A short message at the bottom. `action` adds a button, e.g. { label: 'Undo', fn }.
 let toastTimer;
-function toast(msg) { const t = $('toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, 3000); }
+function toast(msg, action) {
+  $('toastText').textContent = msg;
+  const a = $('toastAct'); a.hidden = !action;
+  if (action) { a.textContent = action.label; a.onclick = () => { $('toast').hidden = true; action.fn(); }; }
+  $('toast').hidden = false; clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').hidden = true, action ? 6000 : 3000);
+}
 function notice(msg, kind = 'warn') { const n = $('notice'); n.hidden = !msg; n.textContent = msg || ''; n.className = 'notice ' + kind; }
 async function copyText(text, msg = 'Copied to clipboard') {
   try { await navigator.clipboard.writeText(text); toast(msg); return true; } catch (e) { toast('Could not copy'); return false; }
@@ -52,13 +65,16 @@ function downloadBlob(text, filename, type = 'text/plain') {
 }
 
 // One reusable dialog. Resolves true / the typed text, or null when cancelled.
-function dlg({ title, text = '', ok = 'OK', cancel = 'Cancel', danger = false, input = null }) {
+// `html` is only ever text written in this file, never anything from a transcript.
+function dlg({ title, text = '', html = '', ok = 'OK', cancel = 'Cancel', danger = false, input = null }) {
   const d = $('dlg'), inp = $('dlgInput');
   if (d.open) return Promise.resolve(null);
-  $('dlgTitle').textContent = title; $('dlgText').textContent = text; $('dlgText').hidden = !text;
+  $('dlgTitle').textContent = title;
+  if (html) $('dlgText').innerHTML = html; else $('dlgText').textContent = text;
+  $('dlgText').hidden = !text && !html;
   inp.hidden = input === null; inp.value = input ?? '';
   $('dlgOk').textContent = ok; $('dlgOk').className = 'btn ' + (danger ? 'danger' : 'primary');
-  $('dlgCancel').textContent = cancel;
+  $('dlgCancel').textContent = cancel; $('dlgCancel').hidden = !cancel;
   d.returnValue = ''; d.showModal();
   if (input !== null) { inp.focus(); inp.select(); }
   return new Promise(res => d.addEventListener('close', () =>
@@ -78,18 +94,181 @@ function cue() {
   } catch (e) {}
 }
 
-// Switch between the main views (recorder, viewer, import, trash, storage).
+// Switch between the screens. The status bar shows the open screen's word count.
+const VIEW_NAMES = { home: 'Home', live: 'Recorder', import: 'Import a file', trash: 'Trash', monitor: 'Monitor', logs: 'Logs' };
+let current = 'home';
+const statsText = {};
+
 function showView(id) {
+  current = id;
+  closeMenu();
   for (const v of document.querySelectorAll('main > .view')) v.hidden = v.id !== id;
   for (const b of document.querySelectorAll('.nav[data-view]')) b.classList.toggle('sel', b.dataset.view === id);
   if (id !== 'viewer') { viewing = null; renderFiles(); }
+  if (id === 'home') renderHome();
   if (id === 'trash') loadTrash();
-  if (id === 'storage') loadStorage();
+  if (id === 'monitor') loadMonitor();
+  if (id === 'logs') loadLogs();
+  setWinTitle(); showStats();
 }
+function setWinTitle() {
+  $('winTitle').textContent = 'Meeting Companion - ' + (current === 'viewer' && doc ? doc.title : VIEW_NAMES[current]);
+}
+function setStats(view, text) { statsText[view] = text; if (current === view) showStats(); }
+function showStats() { $('sbStats').textContent = statsText[current] || ''; }
+
 document.querySelectorAll('.nav[data-view]').forEach(b => b.onclick = () => showView(b.dataset.view));
+document.addEventListener('click', e => { const g = e.target.closest('[data-go]'); if (g) showView(g.dataset.go); });
 
 // =====================================================================
-// 2. Transcript format
+// 2. Themes
+// Each theme only changes colours, borders and fonts (see app.css).
+// =====================================================================
+
+const THEMES = [['tape', 'Tape deck'], ['w95', 'Windows 95'], ['w11', 'Windows 11'], ['paper', 'Paper']];
+const MODES = [['light', 'Light'], ['dark', 'Dark'], ['auto', 'Follow Windows']];
+const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+
+function applyTheme() {
+  const t = pref('theme') || 'tape', m = pref('mode') || 'auto';
+  document.documentElement.dataset.theme = THEMES.some(x => x[0] === t) ? t : 'tape';
+  document.documentElement.dataset.mode = m === 'auto' ? (darkQuery.matches ? 'dark' : 'light') : m;
+}
+function setTheme(t) { pref('theme', t); applyTheme(); }
+function setMode(m) { pref('mode', m); applyTheme(); }
+darkQuery.addEventListener('change', applyTheme);
+
+// =====================================================================
+// 3. Menus
+// A menu is a list of items: { label, icon, act, sub, checked, danger, disabled } or '-' for a line.
+// =====================================================================
+
+function menuEl(items) {
+  const m = document.createElement('div');
+  m.className = 'menu'; m.setAttribute('role', 'menu');
+  for (const it of items) {
+    if (it === '-') { m.append(document.createElement('hr')); continue; }
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'mi' + (it.danger ? ' danger' : ''); b.disabled = !!it.disabled;
+    b.setAttribute('role', 'menuitem');
+    b.innerHTML = `<span class="ic">${it.checked ? icon('check') : it.icon ? icon(it.icon) : ''}</span><span></span>` +
+      (it.sub ? `<span class="key">${icon('chev')}</span>` : '');
+    b.children[1].textContent = it.label;
+    if (it.sub) {
+      const wrap = document.createElement('div'); wrap.className = 'mi-wrap';
+      const sub = menuEl(it.sub); sub.classList.add('sub');
+      b.onclick = e => { e.stopPropagation(); wrap.classList.add('show'); sub.querySelector('.mi:not(:disabled)')?.focus(); };
+      wrap.append(b, sub); m.append(wrap);
+    } else {
+      b.onclick = e => { e.stopPropagation(); closeMenu(); if (it.act) it.act(); };
+      m.append(b);
+    }
+  }
+  return m;
+}
+
+// Show a menu at (x, y). With alignRight, x is where the menu's right edge goes.
+function openMenu(items, x, y, alignRight = false) {
+  closeMenu();
+  const m = menuEl(items); m.id = 'menu';
+  $('menu').replaceWith(m);
+  const r = m.getBoundingClientRect();
+  if (alignRight) x -= r.width;
+  x = Math.max(4, Math.min(x, innerWidth - r.width - 4));
+  y = Math.max(4, Math.min(y, innerHeight - r.height - 4));
+  m.style.left = x + 'px'; m.style.top = y + 'px';
+  if (x + r.width * 2 > innerWidth) m.querySelectorAll('.sub').forEach(s => s.classList.add('flip'));
+  m.querySelector('.mi:not(:disabled)')?.focus({ preventScroll: true });
+}
+function closeMenu() {
+  const m = $('menu');
+  if (m && !m.hidden) { m.hidden = true; m.innerHTML = ''; }
+  document.querySelectorAll('.menubar .open').forEach(b => b.classList.remove('open'));
+}
+const menuOpen = () => !$('menu').hidden;
+function openMenuAt(el, items, alignRight = false) {
+  const r = el.getBoundingClientRect();
+  openMenu(items, alignRight ? r.right : r.left, r.bottom + 2, alignRight);
+}
+
+document.addEventListener('click', closeMenu);
+window.addEventListener('blur', closeMenu);
+window.addEventListener('resize', closeMenu);
+document.addEventListener('keydown', e => {
+  if (!menuOpen()) return;
+  const all = [...$('menu').querySelectorAll('.mi:not(:disabled)')].filter(b => b.offsetParent);
+  const i = all.indexOf(document.activeElement);
+  if (e.key === 'Escape') { closeMenu(); e.preventDefault(); }
+  else if (e.key === 'ArrowDown') { all[(i + 1) % all.length]?.focus(); e.preventDefault(); }
+  else if (e.key === 'ArrowUp') { all[(i - 1 + all.length) % all.length]?.focus(); e.preventDefault(); }
+  else if (e.key === 'ArrowRight' && document.activeElement.parentElement.classList.contains('mi-wrap')) { document.activeElement.click(); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') {
+    const wrap = document.activeElement.closest('.sub')?.parentElement;
+    if (wrap) { wrap.classList.remove('show'); wrap.firstElementChild.focus(); e.preventDefault(); }
+  }
+});
+
+// ---- the menu bar ----
+
+const MENUS = {
+  file: () => [
+    { label: 'New recording', icon: 'mic', act: () => showView('live') },
+    { label: 'Import a file…', icon: 'upload', act: () => showView('import') },
+    '-',
+    { label: 'Export as Markdown', icon: 'download', disabled: current !== 'viewer', act: () => shareAction('dl-md', viewing) },
+    { label: 'Export as text', icon: 'download', disabled: current !== 'viewer', act: () => shareAction('dl-txt', viewing) },
+    '-',
+    { label: 'Stop the Audio Bridge', icon: 'power', disabled: recording() || !bridgeUp, act: quitBridge },
+  ],
+  view: () => [
+    { label: 'Home', icon: 'home', act: () => showView('home') },
+    { label: 'Recorder', icon: 'mic', act: () => showView('live') },
+    { label: 'Trash', icon: 'trash', act: () => showView('trash') },
+    '-',
+    { label: 'Theme', icon: 'palette', sub: THEMES.map(([id, name]) => ({ label: name, checked: document.documentElement.dataset.theme === id, act: () => setTheme(id) })) },
+    { label: 'Light or dark', sub: MODES.map(([id, name]) => ({ label: name, checked: (pref('mode') || 'auto') === id, act: () => setMode(id) })) },
+  ],
+  tools: () => [
+    { label: 'Monitor', icon: 'monitor', act: () => showView('monitor') },
+    { label: 'Logs', icon: 'logs', act: () => showView('logs') },
+    '-',
+    { label: 'Start the Audio Bridge', icon: 'power', disabled: bridgeUp, act: startBridge },
+  ],
+  help: () => [
+    { label: 'How to use', icon: 'help', act: showHelp },
+    { label: 'About Meeting Companion', act: showAbout },
+  ],
+};
+
+function openBarMenu(b) {
+  openMenuAt(b, MENUS[b.dataset.menu]());
+  b.classList.add('open');
+}
+document.querySelectorAll('.menubar [data-menu]').forEach(b => {
+  b.onclick = e => { e.stopPropagation(); b.classList.contains('open') ? closeMenu() : openBarMenu(b); };
+  // like a desktop app: once one menu is open, pointing at another opens that one
+  b.onmouseenter = () => { if (document.querySelector('.menubar .open') && !b.classList.contains('open')) openBarMenu(b); };
+});
+
+function showHelp() {
+  dlg({ title: 'How to use Meeting Companion', cancel: '', html: `
+    <p><b>Record a meeting:</b> press <b>New recording</b>, choose <i>Laptop audio</i> (everything this laptop plays) or
+      <i>Share a tab</i>, then <b>Start recording</b>. Click Stop twice to finish.</p>
+    <p><b>During the meeting:</b> the star adds a bookmark; type a note and press Enter to add it to the transcript.</p>
+    <p><b>Your transcripts:</b> right-click one (or use its ⋯ button) to rename, move, share or delete it.
+      Drag it onto a folder, or onto Trash. Click a sentence to hear that moment.</p>
+    <p><b>Problems?</b> The status bar at the bottom shows whether the app and the Audio Bridge are running.
+      Tools → Logs shows what went wrong.</p>` });
+}
+function showAbout() {
+  dlg({ title: 'Meeting Companion', cancel: '', html: `
+    <p>Version ${VERSION}</p>
+    <p>Turns meetings into text on this laptop with an offline speech model (faster-whisper).
+      Recordings, transcripts and logs never leave this computer.</p>` });
+}
+
+// =====================================================================
+// 4. Transcript format
 // A transcript file: a few header lines, then one line per sentence:
 //   [10:32:05] What was said.
 //   [10:32:09] >> NOTE: something typed during the meeting
@@ -197,10 +376,13 @@ function toMarkdown(title, meta, lines) {
 }
 
 const plainText = lines => lines.map(l => `[${l.time}] ` + (l.kind === 'note' ? 'Note: ' : l.kind === 'bookmark' ? '★ Bookmark ' : '') + l.text).join('\n');
+const metaOf = d => [(d.head[0] || '').replace(/^Meeting transcript - /, ''), (d.head[1] || '').replace(/ \| /g, ' · ')].filter(Boolean).join('  ·  ');
 
 // =====================================================================
-// 3. Status
+// 5. Status
 // =====================================================================
+
+let srvUp = null, bridgeUp = false, laptopMem = null;
 
 function setLed(k, s, text) {
   $(k + 'Led').dataset.s = s; $(k + 'Text').textContent = text;
@@ -220,39 +402,56 @@ function bridgeCmd(cmd, ms = 4000) {
 // The browser can't run a .bat file. audio-bridge.bat registers an "mcbridge:" link
 // that starts the bridge hidden; the browser asks once before opening it.
 function launchBridge() { location.href = 'mcbridge:start'; }
+function startBridge() { launchBridge(); setTimeout(health, 3000); }
+async function quitBridge() {
+  const r = await bridgeCmd('quit');
+  toast(r && r.ok ? 'Audio Bridge stopped' : (r && r.error) || 'Could not stop the Audio Bridge');
+  setTimeout(health, 800);
+}
+$('brStart').onclick = startBridge;
+$('brQuit').onclick = quitBridge;
 
 async function health() {
   const up = await loadFiles();
   if (up && !models.length) loadConfig().catch(() => {});
   if (up && phase === 'idle' && !events) openEvents();          // a recording started in another tab
   if (up) getJSON('/api/trash').then(t => $('trashCount').textContent = t.length ? t.length : '').catch(() => {});
-  if (recording()) return;
-  const b = await bridgeCmd('ping', 1500);
-  setLed('br', b ? 'ok' : 'off', b ? 'Audio Bridge running' : 'Audio Bridge off. Starts when you record.');
-  if (phase === 'idle') sourceHint(!!b);
+  if (up) getJSON('/api/monitor').then(showMemory).catch(() => {});
+  if (!recording()) {
+    const b = await bridgeCmd('stats', 1500);
+    bridgeUp = !!b;
+    if (b && b.memory) laptopMem = b.memory;
+    setLed('br', b ? 'ok' : 'off', b ? 'Audio Bridge running' : 'Audio Bridge off · starts when you record');
+    if (phase === 'idle') sourceHint(!!b);
+  }
+  if (current === 'home') renderHome();
 }
 
-$('brStart').onclick = () => { launchBridge(); setTimeout(health, 3000); };
-$('brQuit').onclick = async () => {
-  const r = await bridgeCmd('quit');
-  toast(r && r.ok ? 'Audio Bridge stopped' : (r && r.error) || 'Could not stop the Audio Bridge');
-  setTimeout(health, 800);
-};
+function showMemory(m) {
+  const app = m.memory != null ? 'App ' + size(m.memory) : '';
+  const lap = laptopMem ? `Laptop ${(laptopMem.used / 1e9).toFixed(1)} / ${(laptopMem.total / 1e9).toFixed(1)} GB` : '';
+  $('sbMem').textContent = [app, lap].filter(Boolean).join(' · ');
+}
 
 // =====================================================================
-// 4. Library
+// 6. Library
 // =====================================================================
 
 let files = [], folders = [], filesKey = '', viewing = null, searchHits = [], dragName = null;
 const openFolders = new Set(JSON.parse(pref('open-folders') || '[]'));
+const canShareFiles = (() => { try { return !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.md', { type: 'text/markdown' })] })); } catch (e) { return false; } })();
 
 async function loadFiles() {
   let data;
   try { data = await getJSON('/api/transcripts'); }
-  catch (e) { setLed('srv', 'bad', 'Server offline. Open Docker Desktop.'); return false; }
-  setLed('srv', 'ok', 'Server running');
+  catch (e) { srvUp = false; setLed('srv', 'bad', 'App offline · open Docker Desktop'); return false; }
+  srvUp = true; setLed('srv', 'ok', 'App running');
   const key = JSON.stringify(data);
-  if (key !== filesKey) { files = data.files; folders = data.folders; filesKey = key; renderFiles(); if (viewing) fillFolderSelect(); }
+  if (key !== filesKey) {
+    files = data.files; folders = data.folders; filesKey = key; renderFiles();
+    if (viewing) fillFolderSelect();
+    if (current === 'home') renderHome();
+  }
   return true;
 }
 
@@ -265,12 +464,14 @@ function dayLabel(d) {
   return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
 }
 
-function fileButton(f) {
+// One transcript in a list. Right-click it, or use its ⋯ button, for everything you can do with it.
+function fileRow(f, withDay = false) {
   const d = f.started ? new Date(f.started) : null;
-  const time = d ? d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
+  const time = d ? (withDay ? dayLabel(d) + ', ' : '') + d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
   const meta = f.active ? '<span class="live-tag">Recording now</span>' : esc([time, plural(f.lines, 'line')].filter(Boolean).join(' · '));
-  return `<button class="file${viewing === f.name ? ' sel' : ''}" data-name="${esc(f.name)}" draggable="${!f.active}">
-    <span class="ft">${esc(f.title || 'Untitled meeting')}</span><span class="fm">${meta}</span></button>`;
+  return `<div class="file${viewing === f.name ? ' sel' : ''}" role="button" tabindex="0" data-name="${esc(f.name)}" draggable="${!f.active}">
+    <span class="fx"><span class="ft">${esc(f.title || 'Untitled meeting')}</span><span class="fm">${meta}</span></span>
+    ${f.active ? '' : `<button class="ibtn more" title="More actions" aria-label="More actions">${icon('more')}</button>`}</div>`;
 }
 
 function renderFiles() {
@@ -278,22 +479,22 @@ function renderFiles() {
   let html = '';
   if (q) {
     const byTitle = files.filter(f => f.title.toLowerCase().includes(q));
-    html += `<div class="group">Titles</div>` + (byTitle.map(fileButton).join('') || '<p class="files-empty">No titles match.</p>');
+    html += `<div class="group">Titles</div>` + (byTitle.map(f => fileRow(f)).join('') || '<p class="files-empty">No titles match.</p>');
     if (q.length >= 2) {
       html += `<div class="group">Found in text</div>`;
-      html += searchHits.map(h => `<button class="file" data-name="${esc(h.name)}" data-time="${esc(h.time)}">
+      html += searchHits.map(h => `<div class="file" role="button" tabindex="0" data-name="${esc(h.name)}" data-time="${esc(h.time)}"><span class="fx">
         <span class="ft">${esc(h.title || 'Untitled meeting')}</span>
-        <span class="fm">${esc(h.time)} · ${highlight(h.text.replace(/^>> NOTE: /, 'Note: ').replace(/^>> BOOKMARK:? ?/, '★ '), q)}</span></button>`).join('') || '<p class="files-empty">No text matches.</p>';
+        <span class="fm">${esc(h.time)} · ${highlight(h.text.replace(/^>> NOTE: /, 'Note: ').replace(/^>> BOOKMARK:? ?/, '★ '), q)}</span></span></div>`).join('') || '<p class="files-empty">No text matches.</p>';
     }
     $('files').innerHTML = html; return;
   }
-  html += `<div class="group">Folders <button class="link" id="newFolder">+ New folder</button></div>`;
+  html += `<div class="group">Folders <button class="ibtn" id="newFolder" title="New folder" aria-label="New folder">${icon('folder-plus')}</button></div>`;
   for (const name of folders) {
     const inside = files.filter(f => f.folder === name), open = openFolders.has(name);
-    html += `<div class="folder" data-folder="${esc(name)}"><span class="caret">${open ? '▾' : '▸'}</span>${esc(name)}
-      <span class="n">${inside.length}</span><span class="acts"><button class="link" data-rename-folder="${esc(name)}">Rename</button>
-      <button class="link" data-delete-folder="${esc(name)}">Delete</button></span></div>`;
-    if (open) html += `<div class="folder-files">${inside.map(fileButton).join('') || '<p class="files-empty">Drag transcripts here.</p>'}</div>`;
+    html += `<div class="folder" data-folder="${esc(name)}" tabindex="0"><span class="caret">${open ? '▾' : '▸'}</span>${icon('folder')}
+      <span class="fx">${esc(name)}</span><span class="n">${inside.length}</span>
+      <button class="ibtn more" title="Folder actions" aria-label="Folder actions">${icon('more')}</button></div>`;
+    if (open) html += `<div class="folder-files">${inside.map(f => fileRow(f)).join('') || '<p class="files-empty">Drag transcripts here.</p>'}</div>`;
   }
   if (!folders.length) html += '<p class="files-empty">Create a folder, then drag transcripts into it.</p>';
   const loose = files.filter(f => !f.folder);
@@ -302,7 +503,7 @@ function renderFiles() {
   for (const f of loose) {
     const g = f.started ? dayLabel(new Date(f.started)) : 'Other';
     if (g !== last) { html += `<div class="subgroup">${esc(g)}</div>`; last = g; }
-    html += fileButton(f);
+    html += fileRow(f);
   }
   if (!files.length) html += '<p class="files-empty">Transcripts you record will appear here.</p>';
   $('files').innerHTML = html;
@@ -327,57 +528,230 @@ $('filter').oninput = () => {
   }, 300);
 };
 
-$('files').onclick = async e => {
+// ---- what you can do with a transcript or a folder (used by menus, buttons and drag and drop) ----
+
+const enc = encodeURIComponent;
+
+function fileMenu(name) {
+  const f = files.find(x => x.name === name);
+  if (!f) return [];
+  if (f.active) return [{ label: 'Open the recorder', icon: 'mic', act: () => showView('live') }];
+  return [
+    { label: 'Open', icon: 'file', act: () => openFile(name) },
+    { label: 'Play audio', icon: 'play', disabled: !f.audio, act: async () => { await openFile(name); audio.play().catch(() => {}); } },
+    '-',
+    { label: 'Rename…', icon: 'rename', act: () => renameFile(name) },
+    { label: 'Move to folder', icon: 'folder', sub: [
+      { label: 'No folder (Recent)', checked: !f.folder, act: () => moveFile(name, '') },
+      ...folders.map(n => ({ label: n, checked: f.folder === n, act: () => moveFile(name, n) })),
+      '-',
+      { label: 'New folder…', icon: 'folder-plus', act: () => newFolder(name) },
+    ] },
+    { label: 'Share and export', icon: 'share', sub: shareItems(name) },
+    '-',
+    { label: 'Move to Trash', icon: 'trash', danger: true, act: () => trashFile(name) },
+  ];
+}
+
+function folderMenu(n) {
+  return [
+    { label: openFolders.has(n) ? 'Close' : 'Open', icon: 'folder', act: () => toggleFolder(n) },
+    { label: 'Rename…', icon: 'rename', act: () => renameFolder(n) },
+    '-',
+    { label: 'Delete folder', icon: 'trash', danger: true, act: () => deleteFolder(n) },
+  ];
+}
+
+function shareItems(name) {
+  const a = act => () => shareAction(act, name);
+  return [
+    { label: 'Copy text', icon: 'copy', act: a('copy') },
+    { label: 'Copy as Markdown', icon: 'copy', act: a('copy-md') },
+    { label: 'Download Markdown (.md)', icon: 'download', act: a('dl-md') },
+    { label: 'Download text (.txt)', icon: 'download', act: a('dl-txt') },
+    '-',
+    { label: 'Open in Obsidian', act: a('obsidian') },
+    { label: 'Copy for Notion', act: a('notion') },
+    { label: 'Copy for an AI summary', act: a('ai') },
+    ...(canShareFiles ? [{ label: 'Share with another app…', icon: 'share', act: a('share') }] : []),
+  ];
+}
+
+// The open transcript, or read it from the server.
+async function transcriptData(name) {
+  if (doc && doc.name === name) return doc;
+  const raw = await (await api('/api/transcripts/' + enc(name))).text();
+  const f = files.find(x => x.name === name) || {};
+  return { name, title: f.title || 'Untitled meeting', raw, ...parseTranscript(raw, name) };
+}
+
+const AI_PROMPT = 'Summarize this meeting transcript: key points, decisions, action items with owners, and open questions.\n\n';
+
+async function shareAction(act, name) {
+  if (!name) return;
+  let d;
+  try { d = await transcriptData(name); } catch (e) { return toast('Could not read it: ' + e.message); }
+  const md = () => toMarkdown(d.title, metaOf(d), d.lines), base = name.replace(/\.txt$/, '');
+  if (act === 'copy') copyText(plainText(d.lines));
+  else if (act === 'copy-md') copyText(md(), 'Copied as Markdown');
+  else if (act === 'dl-md') downloadBlob(md(), base + '.md', 'text/markdown');
+  else if (act === 'dl-txt') downloadBlob(d.raw, name);
+  else if (act === 'obsidian') {
+    // Obsidian creates a new note from the clipboard (the transcript is too long for a link).
+    if (await copyText(md(), 'Opening Obsidian…')) location.href = 'obsidian://new?name=' + enc(d.title) + '&clipboard=true';
+  }
+  else if (act === 'notion') { if (await copyText(md(), 'Copied. Paste it into a Notion page with Ctrl+V.')) window.open('https://www.notion.so/', '_blank', 'noopener'); }
+  else if (act === 'ai') copyText(AI_PROMPT + md(), 'Copied with a summary request. Paste it into your AI chat.');
+  else if (act === 'share') {
+    try { await navigator.share({ title: d.title, files: [new File([md()], base + '.md', { type: 'text/markdown' })] }); } catch (er) {}
+  }
+}
+
+async function renameFile(name) {
+  const f = files.find(x => x.name === name); if (!f) return;
+  const t = await dlg({ title: 'Rename transcript', text: 'English letters, numbers, spaces and dashes.', input: f.title, ok: 'Rename' });
+  if (t === null) return;
+  try {
+    const r = await (await api('/api/transcripts/' + enc(name), { method: 'PATCH', json: { title: t } })).json();
+    await loadFiles();
+    if (viewing === name) await openFile(r.name);
+    toast('Renamed');
+  } catch (e) { toast('Could not rename: ' + e.message); }
+}
+
+async function moveFile(name, folder) {
+  try {
+    await api('/api/transcripts/' + enc(name), { method: 'PATCH', json: { folder } });
+    if (folder) { openFolders.add(folder); pref('open-folders', JSON.stringify([...openFolders])); }
+    await loadFiles(); if (viewing === name) fillFolderSelect();
+    toast(folder ? `Moved to ${folder}` : 'Moved to Recent');
+  } catch (e) { toast(e.message); }
+}
+
+// Trash keeps it for 10 days, so no "are you sure?": the message offers Undo instead.
+async function trashFile(name) {
+  const f = files.find(x => x.name === name);
+  try { await api('/api/transcripts/' + enc(name), { method: 'DELETE' }); }
+  catch (e) { return toast('Could not delete: ' + e.message); }
+  if (viewing === name) { audio.pause(); doc = null; showView('home'); }
+  await loadFiles(); health();
+  toast(`Moved “${f ? f.title || 'Untitled meeting' : name}” to Trash`, { label: 'Undo', fn: async () => {
+    try { await api(`/api/trash/${enc(name)}/restore`, { method: 'POST' }); await loadFiles(); health(); toast('Restored'); }
+    catch (e) { toast(e.message); }
+  } });
+}
+
+async function newFolder(moveName) {
+  const name = await dlg({ title: 'New folder', input: '', ok: 'Create' });
+  if (!name) return;
+  try {
+    const r = await (await api('/api/folders', { method: 'POST', json: { name } })).json();
+    const created = r.name || name;
+    openFolders.add(created); pref('open-folders', JSON.stringify([...openFolders]));
+    await loadFiles();
+    if (moveName) await moveFile(moveName, created);
+  } catch (e) { toast(e.message); }
+}
+
+function toggleFolder(n) {
+  openFolders.has(n) ? openFolders.delete(n) : openFolders.add(n);
+  pref('open-folders', JSON.stringify([...openFolders])); renderFiles();
+}
+async function renameFolder(old) {
+  const name = await dlg({ title: 'Rename folder', input: old, ok: 'Rename' });
+  if (!name) return;
+  try { await api('/api/folders/' + enc(old), { method: 'PATCH', json: { name } }); await loadFiles(); } catch (e) { toast(e.message); }
+}
+async function deleteFolder(n) {
+  const ok = await dlg({ title: `Delete the folder “${n}”?`, text: 'Only the folder is removed. Its transcripts move back to Recent.', ok: 'Delete folder', danger: true });
+  if (ok) { await api('/api/folders/' + enc(n), { method: 'DELETE' }).catch(e => toast(e.message)); await loadFiles(); }
+}
+
+// ---- clicks, right-clicks and keys on transcripts and folders (sidebar and Home) ----
+
+function openFromRow(row) {
+  const f = files.find(x => x.name === row.dataset.name);
+  if (f && f.active) showView('live'); else openFile(row.dataset.name, row.dataset.time);
+}
+
+document.addEventListener('click', async e => {
   const t = e.target;
-  if (t.id === 'newFolder') {
-    const name = await dlg({ title: 'New folder', input: '', ok: 'Create' });
-    if (name) { try { await api('/api/folders', { method: 'POST', json: { name } }); openFolders.add(name); await loadFiles(); } catch (er) { toast(er.message); } }
-    return;
-  }
-  if (t.dataset.renameFolder) {
-    const old = t.dataset.renameFolder, name = await dlg({ title: 'Rename folder', input: old, ok: 'Rename' });
-    if (name) { try { await api('/api/folders/' + encodeURIComponent(old), { method: 'PATCH', json: { name } }); await loadFiles(); } catch (er) { toast(er.message); } }
-    return;
-  }
-  if (t.dataset.deleteFolder) {
-    const ok = await dlg({ title: `Delete the folder “${t.dataset.deleteFolder}”?`, text: 'Only the folder is removed. Its transcripts move back to Recent.', ok: 'Delete folder', danger: true });
-    if (ok) { await api('/api/folders/' + encodeURIComponent(t.dataset.deleteFolder), { method: 'DELETE' }); await loadFiles(); }
-    return;
+  if (t.closest('#newFolder')) return newFolder();
+  const more = t.closest('.more');
+  if (more) {
+    e.stopPropagation();
+    const row = more.closest('[data-name], [data-folder]');
+    return openMenuAt(more, row.dataset.name ? fileMenu(row.dataset.name) : folderMenu(row.dataset.folder), true);
   }
   const folder = t.closest('.folder');
-  if (folder) {
-    const n = folder.dataset.folder;
-    openFolders.has(n) ? openFolders.delete(n) : openFolders.add(n);
-    pref('open-folders', JSON.stringify([...openFolders])); renderFiles(); return;
-  }
-  const b = t.closest('.file'); if (!b) return;
-  const f = files.find(x => x.name === b.dataset.name);
-  if (f && f.active) showView('live'); else openFile(b.dataset.name, b.dataset.time);
-};
+  if (folder) return toggleFolder(folder.dataset.folder);
+  const row = t.closest('.file[data-name]');
+  if (row) openFromRow(row);
+});
 
-// Drag a transcript onto a folder (or onto "Recent" to take it out of its folder).
-$('files').addEventListener('dragstart', e => { const b = e.target.closest('.file'); dragName = b && b.dataset.name; });
-$('files').addEventListener('dragover', e => {
-  const target = dragName && e.target.closest('[data-folder]');
-  document.querySelectorAll('.drop-target').forEach(x => x !== target && x.classList.remove('drop-target'));
+document.addEventListener('contextmenu', e => {
+  const row = e.target.closest('.file[data-name], .folder[data-folder]');
+  if (!row) return;                       // elsewhere the browser's own menu (e.g. copy) still works
+  e.preventDefault();
+  const items = row.dataset.name ? fileMenu(row.dataset.name) : folderMenu(row.dataset.folder);
+  if (items.length) openMenu(items, e.clientX, e.clientY);
+});
+
+document.addEventListener('keydown', e => {
+  const row = e.target.closest && e.target.closest('.file[data-name], .folder[data-folder]');
+  if (!row || e.target !== row) return;
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.dataset.name ? openFromRow(row) : toggleFolder(row.dataset.folder); }
+  else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+    e.preventDefault();
+    openMenuAt(row, row.dataset.name ? fileMenu(row.dataset.name) : folderMenu(row.dataset.folder));
+  }
+  else if (e.key === 'Delete' && row.dataset.name) trashFile(row.dataset.name);
+});
+
+// Drag a transcript onto a folder, onto "Recent" (out of its folder), or onto Trash.
+document.addEventListener('dragstart', e => { const b = e.target.closest && e.target.closest('.file[data-name]'); dragName = b && b.dataset.name; });
+const dropTarget = e => dragName && e.target.closest && e.target.closest('.side [data-folder], #navTrash');
+document.addEventListener('dragover', e => {
+  const target = dropTarget(e);
+  document.querySelectorAll('.drop-target').forEach(x => x !== target && x !== $('drop') && x.classList.remove('drop-target'));
   if (target) { e.preventDefault(); target.classList.add('drop-target'); }
 });
-$('files').addEventListener('drop', async e => {
-  const target = e.target.closest('[data-folder]');
-  document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
-  if (!target || !dragName) return;
-  e.preventDefault();
-  try {
-    await api('/api/transcripts/' + encodeURIComponent(dragName), { method: 'PATCH', json: { folder: target.dataset.folder } });
-    if (target.dataset.folder) openFolders.add(target.dataset.folder);
-    await loadFiles(); if (viewing === dragName) fillFolderSelect();
-  } catch (er) { toast(er.message); }
+document.addEventListener('drop', async e => {
+  const target = dropTarget(e), name = dragName;
+  document.querySelectorAll('.side .drop-target').forEach(x => x.classList.remove('drop-target'));
   dragName = null;
+  if (!target || !name) return;
+  e.preventDefault();
+  if (target.id === 'navTrash') trashFile(name);
+  else if ((files.find(f => f.name === name) || {}).folder !== target.dataset.folder) moveFile(name, target.dataset.folder);
 });
-$('files').addEventListener('dragend', () => { dragName = null; document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target')); });
+document.addEventListener('dragend', () => { dragName = null; document.querySelectorAll('.side .drop-target').forEach(x => x.classList.remove('drop-target')); });
 
 // =====================================================================
-// 5. Viewer
+// 7. Home
+// The first screen, and where you land when nothing else is going on.
+// =====================================================================
+
+function renderHome() {
+  const h = new Date().getHours();
+  $('hello').textContent = h < 5 ? 'Working late' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+  const busy = recording() || phase === 'finishing';
+  $('homeLive').hidden = !busy;
+  if (busy) $('homeLiveText').textContent = phase === 'finishing' ? 'Saving the last recording…' : 'Recording now · ' + duration((Date.now() - startedAt) / 1000);
+  const m = models.find(x => x.id === $('model').value);
+  const checks = [
+    srvUp ? ['ok', 'The app is running', 'Docker Desktop is on.'] : ['bad', 'The app is offline', 'Open Docker Desktop and wait until it says it’s running.'],
+    bridgeUp ? ['ok', 'The Audio Bridge is running', 'Ready to record laptop audio.'] : ['', 'The Audio Bridge is off', 'It starts by itself when you record laptop audio.'],
+    !m ? ['', 'Speech model', 'Waiting for the app…']
+      : m.downloaded ? ['ok', `${LABEL[m.id]} model downloaded`, 'Works offline.'] : ['', `${LABEL[m.id]} model not downloaded yet`, `Downloads once (${size(m.bytes)}) the first time you record.`],
+  ];
+  $('homeChecks').innerHTML = checks.map(([s, t, d]) => `<li><span class="led" data-s="${s}"></span><div>${esc(t)}<small>${esc(d)}</small></div></li>`).join('');
+  const recent = files.filter(f => !f.active).slice(0, 6);
+  $('homeRecent').innerHTML = recent.map(f => fileRow(f, true)).join('') || '<p class="files-empty">Your recordings will appear here.</p>';
+}
+
+// =====================================================================
+// 8. Viewer
 // =====================================================================
 
 let doc = null;   // the open transcript: { name, title, raw, head, lines, start, hasAudio }
@@ -385,7 +759,7 @@ let doc = null;   // the open transcript: { name, title, raw, head, lines, start
 async function openFile(name, jumpTo) {
   if (editing() && !await leaveEdit()) return;
   let raw;
-  try { raw = await (await api('/api/transcripts/' + encodeURIComponent(name))).text(); }
+  try { raw = await (await api('/api/transcripts/' + enc(name))).text(); }
   catch (e) { toast('Could not open it: ' + e.message); loadFiles(); return; }
   if (!files.some(x => x.name === name)) await loadFiles();      // e.g. a transcript saved a moment ago
   const f = files.find(x => x.name === name) || { title: name, audio: false };
@@ -393,7 +767,7 @@ async function openFile(name, jumpTo) {
   viewing = name;
   showView('viewer'); viewing = name; renderFiles();
   $('vTitle').textContent = doc.title;
-  $('vMeta').textContent = docMeta();
+  $('vMeta').textContent = metaOf(doc);
   fillFolderSelect();
   renderTranscript($('vtx'), doc.lines);
   if (!doc.lines.length) $('vtx').innerHTML = '<div class="empty"><p>This transcript has no lines.</p></div>';
@@ -406,41 +780,20 @@ async function openFile(name, jumpTo) {
   }
 }
 
-function docMeta() {
-  return [(doc.head[0] || '').replace(/^Meeting transcript - /, ''), (doc.head[1] || '').replace(/ \| /g, ' · ')].filter(Boolean).join('  ·  ');
-}
-
 function docSeconds() {
   return isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (doc.lines.length ? doc.lines[doc.lines.length - 1].sec : 0);
 }
-const updateViewStats = () => { if (doc) $('vStats').textContent = stats(doc.lines, docSeconds()); };
+const updateViewStats = () => { if (doc) setStats('viewer', stats(doc.lines, docSeconds())); };
 
 function fillFolderSelect() {
   const f = files.find(x => x.name === viewing);
   $('vFolder').innerHTML = '<option value="">No folder</option>' + folders.map(n => `<option>${esc(n)}</option>`).join('');
   $('vFolder').value = f ? f.folder : '';
 }
-$('vFolder').onchange = async () => {
-  try { await api('/api/transcripts/' + encodeURIComponent(viewing), { method: 'PATCH', json: { folder: $('vFolder').value } }); await loadFiles(); toast('Moved'); }
-  catch (e) { toast(e.message); }
-};
-
-$('vRename').onclick = async () => {
-  const t = await dlg({ title: 'Rename transcript', text: 'English letters, numbers, spaces and dashes.', input: doc.title, ok: 'Rename' });
-  if (t === null) return;
-  try {
-    const r = await (await api('/api/transcripts/' + encodeURIComponent(viewing), { method: 'PATCH', json: { title: t } })).json();
-    await loadFiles(); await openFile(r.name); toast('Renamed');
-  } catch (e) { toast('Could not rename: ' + e.message); }
-};
-
-$('vDelete').onclick = async () => {
-  const ok = await dlg({ title: `Move “${doc.title}” to the trash?`, text: 'You can restore it from Trash for 10 days. After that it is deleted for good, with its audio.', ok: 'Move to trash', danger: true });
-  if (!ok) return;
-  try { await api('/api/transcripts/' + encodeURIComponent(viewing), { method: 'DELETE' }); }
-  catch (e) { toast('Could not delete: ' + e.message); return; }
-  audio.pause(); await loadFiles(); showView('live'); toast('Moved to trash'); health();
-};
+$('vFolder').onchange = () => moveFile(viewing, $('vFolder').value);
+$('vRename').onclick = () => renameFile(viewing);
+$('vDelete').onclick = () => trashFile(viewing);
+$('vShare').onclick = e => { e.stopPropagation(); openMenuAt($('vShare'), shareItems(viewing), true); };
 
 // Edit mode: only after clicking Edit. Nothing is saved until Save.
 const editing = () => !$('vEditor').hidden;
@@ -458,39 +811,13 @@ async function leaveEdit() {
 }
 $('vCancel').onclick = leaveEdit;
 $('vSave').onclick = async () => {
-  try { await api('/api/transcripts/' + encodeURIComponent(viewing), { method: 'PUT', json: { text: $('vEditor').value } }); }
+  try { await api('/api/transcripts/' + enc(viewing), { method: 'PUT', json: { text: $('vEditor').value } }); }
   catch (e) { return toast('Could not save: ' + e.message); }
   setEditing(false); await openFile(viewing); toast('Saved. The first version is kept as a backup.');
 };
 
-// Share & export menu
-$('vShare').onclick = e => { e.stopPropagation(); $('shareMenu').hidden = !$('shareMenu').hidden; };
-document.addEventListener('click', () => $('shareMenu').hidden = true);
-const docMarkdown = () => toMarkdown(doc.title, docMeta(), doc.lines);
-const AI_PROMPT = 'Summarize this meeting transcript: key points, decisions, action items with owners, and open questions.\n\n';
-
-$('shareMenu').onclick = async e => {
-  const act = e.target.dataset.act; if (!act) return;
-  const base = viewing.replace(/\.txt$/, '');
-  if (act === 'copy') copyText(plainText(doc.lines));
-  else if (act === 'copy-md') copyText(docMarkdown(), 'Copied as Markdown');
-  else if (act === 'dl-md') downloadBlob(docMarkdown(), base + '.md', 'text/markdown');
-  else if (act === 'dl-txt') downloadBlob(doc.raw, viewing);
-  else if (act === 'obsidian') {
-    // Obsidian creates a new note from the clipboard (the transcript is too long for a link).
-    if (await copyText(docMarkdown(), 'Opening Obsidian…'))
-      location.href = 'obsidian://new?name=' + encodeURIComponent(doc.title) + '&clipboard=true';
-  }
-  else if (act === 'notion') { if (await copyText(docMarkdown(), 'Copied. Paste it into a Notion page with Ctrl+V.')) window.open('https://www.notion.so/', '_blank', 'noopener'); }
-  else if (act === 'ai') copyText(AI_PROMPT + docMarkdown(), 'Copied with a summary request. Paste it into your AI chat.');
-  else if (act === 'share') {
-    try { await navigator.share({ title: doc.title, files: [new File([docMarkdown()], base + '.md', { type: 'text/markdown' })] }); } catch (er) {}
-  }
-};
-try { $('shareNative').hidden = !(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.md', { type: 'text/markdown' })] })); } catch (e) {}
-
 // =====================================================================
-// 6. Player
+// 9. Player
 // =====================================================================
 
 const audio = $('audio');
@@ -500,7 +827,7 @@ const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
 function loadAudio() {
   $('player').hidden = !doc.hasAudio;
   audio.pause();
-  if (doc.hasAudio) { audio.src = '/api/transcripts/' + encodeURIComponent(doc.name) + '/audio'; audio.load(); }
+  if (doc.hasAudio) { audio.src = '/api/transcripts/' + enc(doc.name) + '/audio'; audio.load(); }
   else audio.removeAttribute('src');
   spans = [...$('vtx').querySelectorAll('.s')];
   nowSpan = null;
@@ -527,10 +854,11 @@ function seek(sec) {
 }
 
 function updatePlayer() {
+  if (!doc) return;
   const total = docSeconds(), cur = audio.currentTime || 0;
   $('pCur').textContent = duration(cur); $('pDur').textContent = duration(total);
   $('pFill').style.width = total ? Math.min(100, 100 * cur / total) + '%' : '0';
-  $('playBtn').classList.toggle('playing', !audio.paused);
+  $('playBtn').querySelector('use').setAttribute('href', audio.paused ? '#i-play' : '#i-pause');
   $('playBtn').setAttribute('aria-label', audio.paused ? 'Play' : 'Pause');
   // highlight the sentence being played, and keep it in view
   let cand = null;
@@ -567,7 +895,7 @@ $('vtx').onclick = e => {
 };
 
 // =====================================================================
-// 7. Recorder
+// 10. Recorder
 // Phases: idle → starting → recording → finishing → done.
 // The server owns the recording; this page only starts it, follows it and stops it,
 // so closing or reloading the page doesn't stop a Laptop-audio recording.
@@ -593,6 +921,7 @@ async function loadConfig() {
     sel.value = models.some(m => m.id === keep) ? keep : c.default;
   }
   modelHint();
+  if (current === 'home') renderHome();
 }
 function modelHint() {
   const m = models.find(x => x.id === $('model').value);
@@ -600,12 +929,12 @@ function modelHint() {
     : `Downloads once (${size(m.bytes)}) the first time you use it. That can take several minutes.`;
 }
 
-function sourceHint(bridgeUp) {
+function sourceHint(up) {
   const v = document.querySelector('input[name=source]:checked').value;
   $('sourceHint').textContent = v === 'share'
     ? 'You’ll pick a browser tab and tick “Also share tab audio”. Keep this page open while recording.'
     : 'Records everything this laptop plays (Meet, Teams, Zoom, YouTube).' +
-      (bridgeUp === false ? ' The Audio Bridge is off; it starts when you press Start recording.' : ' You can close this page while it records.');
+      (up === false ? ' The Audio Bridge is off; it starts when you press Start recording.' : ' You can close this page while it records.');
 }
 
 function setStep(k, s, detail = '', pct = null) {
@@ -640,11 +969,13 @@ function render() {
   $('navRecText').textContent = live ? 'Recording now' : phase === 'finishing' ? 'Saving…' : 'Recorder';
   $('openSaved').hidden = !(phase === 'done' && sess && sess.file);
   document.title = (live ? '● Recording · ' : '') + 'Meeting Companion';
+  $('brQuit').hidden = live || !bridgeUp;
   updateLiveStats();
+  if (current === 'home') renderHome();
 }
 
 function updateLiveStats() {
-  $('liveStats').textContent = phase === 'idle' ? '' : stats(liveLines, phase === 'recording' ? (Date.now() - startedAt) / 1000 : (liveLines.length ? liveLines[liveLines.length - 1].sec : 0));
+  setStats('live', phase === 'idle' ? '' : stats(liveLines, phase === 'recording' ? (Date.now() - startedAt) / 1000 : (liveLines.length ? liveLines[liveLines.length - 1].sec : 0)));
 }
 
 function showPending() {
@@ -821,7 +1152,8 @@ async function start() {
       for (let i = 0; i < 25 && !up; i++) { await sleep(800); up = await bridgeCmd('ping', 800); }
     }
     if (!up) return abort('The Audio Bridge didn’t start. Double-click audio-bridge.bat in the meeting-companion folder once (that sets up this button), then try again.', true);
-    const r = await bridgeCmd(`start?session=${encodeURIComponent(s.id)}&mic=${$('mic').checked ? 1 : 0}`, 15000);
+    bridgeUp = true;
+    const r = await bridgeCmd(`start?session=${enc(s.id)}&mic=${$('mic').checked ? 1 : 0}`, 15000);
     if (!r || !r.ok) return abort('The Audio Bridge could not start recording: ' + ((r && r.error) || 'no answer'), true);
     setStep('audio', 'done', 'Laptop audio: ' + deviceLabel(r.device) + ($('mic').checked ? ' + your mic' : ''));
   } else {
@@ -904,7 +1236,7 @@ async function pollDevices() {
 }
 
 async function switchDevice(name) {
-  const r = await bridgeCmd('switch?device=' + encodeURIComponent(name), 8000);
+  const r = await bridgeCmd('switch?device=' + enc(name), 8000);
   if (r && r.ok) { lostWarned = false; toast('Now recording from ' + deviceLabel(r.device)); $('devSelect').value = r.device; }
   else toast('Could not switch the audio device');
 }
@@ -939,7 +1271,7 @@ async function startShareAudio(sessionId) {
     } catch (e) { notice('Your microphone isn’t available, so only the meeting audio is recorded.', 'warn'); }
   }
   const mute = ctx.createGain(); mute.gain.value = 0; node.connect(mute).connect(ctx.destination);
-  audioWs = new WebSocket(`ws://${location.host}/ws/audio?session=${encodeURIComponent(sessionId)}`);
+  audioWs = new WebSocket(`ws://${location.host}/ws/audio?session=${enc(sessionId)}`);
   audioWs.binaryType = 'arraybuffer';
   await new Promise((res, rej) => { audioWs.onopen = res; audioWs.onerror = () => rej(new Error('the server refused the audio')); });
   sendBuf = []; sendLen = 0;
@@ -966,11 +1298,12 @@ setInterval(() => {
   if (phase !== 'recording') return;
   $('clock').textContent = duration((Date.now() - startedAt) / 1000);
   updateLiveStats();
+  if (current === 'home') renderHome();
   const quiet = Date.now() - lastSoundAt;
   if (quiet > 20000) {
     quietShown = true;
     notice(`No sound for ${Math.round(quiet / 1000)} seconds. Check that the meeting is playing on this laptop` +
-      (source === 'bridge' ? ', or pick another device next to “From”.' : '.'), 'warn');
+      (source === 'bridge' ? ', or pick another device in the list next to the note box.' : '.'), 'warn');
   } else if (quietShown) { quietShown = false; notice(''); }
 }, 1000);
 
@@ -980,10 +1313,10 @@ window.addEventListener('beforeunload', e => {
 });
 
 document.querySelectorAll('input[name=source]').forEach(r => r.onchange = () => sourceHint());
-$('model').onchange = modelHint;
+$('model').onchange = () => { modelHint(); if (current === 'home') renderHome(); };
 
 // =====================================================================
-// 8. Import
+// 11. Import
 // =====================================================================
 
 let importFile = null, importXhr = null, importTimer = null;
@@ -999,7 +1332,7 @@ function chooseImport(f) {
   $('importBtn').disabled = f.size > 2 * 1024 ** 3;
 }
 $('fileInput').onchange = () => chooseImport($('fileInput').files[0]);
-$('drop').addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('drop-target'); });
+$('drop').addEventListener('dragover', e => { if (dragName) return; e.preventDefault(); $('drop').classList.add('drop-target'); });
 $('drop').addEventListener('dragleave', () => $('drop').classList.remove('drop-target'));
 $('drop').addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('drop-target'); chooseImport(e.dataTransfer.files[0]); });
 
@@ -1051,7 +1384,7 @@ $('jobCancel').onclick = async () => {
 };
 
 // =====================================================================
-// 9. Trash and Storage
+// 12. Trash
 // =====================================================================
 
 async function loadTrash() {
@@ -1062,18 +1395,19 @@ async function loadTrash() {
   $('trashList').innerHTML = items.length ? items.map(t => `<div class="row">
       <div class="txt"><b>${esc(t.title || 'Untitled meeting')}</b>
       <small>Deleted ${esc(new Date(t.deleted).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }))} · removed for good in ${plural(t.days_left, 'day')}</small></div>
-      <button class="btn" data-restore="${esc(t.name)}">Restore</button>
-      <button class="btn quiet-danger" data-forever="${esc(t.name)}">Delete forever</button></div>`).join('')
+      <button class="ibtn" data-restore="${esc(t.name)}" title="Restore" aria-label="Restore">${icon('restore')}</button>
+      <button class="ibtn danger" data-forever="${esc(t.name)}" title="Delete forever" aria-label="Delete forever">${icon('x')}</button></div>`).join('')
     : '<div class="empty"><p>The trash is empty.</p></div>';
 }
 
 $('trashList').onclick = async e => {
-  const r = e.target.dataset.restore, f = e.target.dataset.forever;
+  const b = e.target.closest('button'); if (!b) return;
+  const r = b.dataset.restore, f = b.dataset.forever;
   try {
-    if (r) { await api(`/api/trash/${encodeURIComponent(r)}/restore`, { method: 'POST' }); toast('Restored'); }
+    if (r) { await api(`/api/trash/${enc(r)}/restore`, { method: 'POST' }); toast('Restored'); }
     else if (f) {
       if (!await dlg({ title: 'Delete forever?', text: 'The transcript and its audio are removed from this laptop. This can’t be undone.', ok: 'Delete forever', danger: true })) return;
-      await api('/api/trash/' + encodeURIComponent(f), { method: 'DELETE' });
+      await api('/api/trash/' + enc(f), { method: 'DELETE' });
     } else return;
   } catch (er) { toast(er.message); }
   loadTrash(); loadFiles();
@@ -1084,41 +1418,97 @@ $('emptyTrash').onclick = async () => {
   loadTrash();
 };
 
-async function loadStorage() {
-  let s;
-  try { s = await getJSON('/api/storage'); } catch (e) { $('storageBody').innerHTML = '<p class="hint">The server is offline.</p>'; return; }
-  const row = (label, bytes, extra = '') => `<span>${label}</span><span class="num">${size(bytes)}</span><span>${extra}</span>`;
-  $('storageBody').innerHTML = `<div class="usage">
-    <h3>Your meetings</h3>
-    ${row('Transcripts', s.transcripts)}
-    ${row('Meeting audio', s.recordings)}
-    ${row('Backups of edited transcripts', s.originals)}
-    ${row('Trash', s.trash, s.trash ? '<button class="link" data-view-trash>Open trash</button>' : '')}
-    <h3>Speech models</h3>
-    ${s.models.map(m => row(DESC[m.id] || m.id, m.bytes, m.downloaded ? `<button class="link" data-del-model="${m.id}">Delete</button>` : '<span class="hint">not downloaded</span>')).join('')}
-  </div>
-  <p class="hint">Deleted models download again the next time you use them. After updating the app, old Docker builds can be
-    removed with <code>docker image prune -f</code> in a terminal.</p>`;
+// =====================================================================
+// 13. Monitor and Logs
+// Both refresh every few seconds while open.
+// =====================================================================
+
+function gauge(part, whole) {
+  const p = whole ? Math.min(100, 100 * part / whole) : 0;
+  return `<div class="gauge"><i class="${p > 90 ? 'full' : p > 75 ? 'high' : ''}" style="width:${p.toFixed(1)}%"></i></div>`;
 }
-$('storageBody').onclick = async e => {
-  if (e.target.dataset.viewTrash !== undefined) return showView('trash');
+const card = (label, value, extra = '') => `<div class="card"><small>${label}</small><b>${value}</b>${extra}</div>`;
+let diskKey = '';
+
+async function loadMonitor() {
+  const [m, s, b] = await Promise.all([getJSON('/api/monitor').catch(() => null), getJSON('/api/storage').catch(() => null),
+    recording() ? null : bridgeCmd('stats', 1500)]);
+  if (b && b.memory) laptopMem = b.memory;
+  if (!m) { $('monitorBody').innerHTML = '<p class="hint">The app is offline. Open Docker Desktop.</p>'; diskKey = ''; return; }
+  showMemory(m);
+  const cards = [
+    card('Meeting Companion memory', m.memory != null ? size(m.memory) : '–', m.memory_limit ? gauge(m.memory, m.memory_limit) + `<small>of ${size(m.memory_limit)} Docker may use</small>` : ''),
+    card('Meeting Companion processor', m.cpu == null ? '…' : m.cpu + '%', gauge(m.cpu || 0, 100) + `<small>${m.busy === 'recording' ? 'Recording' : m.busy === 'importing' ? 'Transcribing a file' : 'Idle'}</small>`),
+    card('Laptop memory', laptopMem ? `${(laptopMem.used / 1e9).toFixed(1)} GB` : '–',
+      laptopMem ? gauge(laptopMem.used, laptopMem.total) + `<small>of ${(laptopMem.total / 1e9).toFixed(1)} GB in use</small>` : '<small>Shown while the Audio Bridge runs</small>'),
+    card('Speech model in memory', m.model_loaded ? LABEL[m.model_loaded] || m.model_loaded : 'None', '<small>Loaded when you record or import</small>'),
+  ].join('');
+  let cardsBox = $('monCards');
+  if (!cardsBox) {
+    $('monitorBody').innerHTML = '<div class="monitor"><h3>Right now</h3></div><div class="cards" id="monCards"></div><div id="monDisk"></div>';
+    cardsBox = $('monCards'); diskKey = '';
+  }
+  cardsBox.innerHTML = cards;
+  // the disk part only changes now and then; redraw it only then, so its buttons stay clickable
+  const key = JSON.stringify(s);
+  if (s && key !== diskKey) {
+    diskKey = key;
+    const row = (label, bytes, extra = '') => `<span>${label}</span><span class="num">${size(bytes)}</span><span>${extra}</span>`;
+    $('monDisk').innerHTML = `<div class="usage">
+      <h3>Disk space: your meetings</h3>
+      ${row('Transcripts', s.transcripts)}
+      ${row('Meeting audio', s.recordings)}
+      ${row('Backups of edited transcripts', s.originals)}
+      ${row('Trash', s.trash, s.trash ? '<button class="link" data-go="trash">Open Trash</button>' : '')}
+      <h3>Disk space: speech models</h3>
+      ${s.models.map(x => row(DESC[x.id] || x.id, x.bytes, x.downloaded ? `<button class="link" data-del-model="${x.id}">Delete</button>` : '<span class="hint">not downloaded</span>')).join('')}
+    </div>
+    <p class="hint">Deleted models download again the next time you use them. After updating the app, old Docker builds can be
+      removed with <code>docker image prune -f</code> in a terminal.</p>`;
+  }
+}
+$('monitorBody').onclick = async e => {
   const id = e.target.dataset.delModel; if (!id) return;
   const m = models.find(x => x.id === id);
   if (!await dlg({ title: `Delete the ${LABEL[id]} model?`, text: `Frees ${size(m ? m.bytes : 0)}. It downloads again the next time you choose it.`, ok: 'Delete model', danger: true })) return;
   try { await api('/api/models/' + id, { method: 'DELETE' }); toast('Model deleted'); } catch (er) { toast(er.message); }
-  loadStorage(); loadConfig().catch(() => {});
+  diskKey = ''; loadMonitor(); loadConfig().catch(() => {});
 };
 
+let logRows = [];
+async function loadLogs() {
+  const [a, b] = await Promise.all([getJSON('/api/logs').catch(() => null), recording() ? null : bridgeCmd('stats', 1500)]);
+  const fromBridge = b && b.logs ? b.logs.map(x => ({ ...x, src: 'Audio Bridge' })) : logRows.filter(x => x.src === 'Audio Bridge');
+  logRows = [...(a || []).map(x => ({ ...x, src: 'App' })), ...fromBridge]
+    .map(x => ({ ...x, d: new Date(x.t) })).sort((p, q) => q.d - p.d);
+  const shown = $('logProblems').checked ? logRows.filter(x => x.level !== 'info') : logRows;
+  const when = d => d.toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  $('logBody').innerHTML = (a ? '' : '<p class="hint">The app is offline, so only Audio Bridge messages are shown.</p>') +
+    (shown.length ? `<table class="logtable">${shown.map(x => `<tr class="${esc(x.level)}"><td>${esc(when(x.d))}</td>
+      <td class="src">${esc(x.src)}</td><td>${esc(x.msg)}</td></tr>`).join('')}</table>`
+      : `<div class="empty"><p>${$('logProblems').checked ? 'No problems logged.' : 'Nothing logged yet.'}</p></div>`);
+}
+$('logProblems').onchange = loadLogs;
+$('logCopy').onclick = () => copyText(logRows.map(x => `${x.t}  ${x.src}  ${x.level}  ${x.msg}`).join('\n'), 'Logs copied');
+
+setInterval(() => {
+  if (document.hidden) return;
+  if (current === 'monitor') loadMonitor();
+  if (current === 'logs') loadLogs();
+}, 4000);
+
 // =====================================================================
-// 10. Start-up
+// 14. Start-up
 // =====================================================================
 
+applyTheme();
 const savedSource = pref('src');
 if (savedSource) { const r = document.querySelector(`input[name=source][value="${savedSource}"]`); if (r) r.checked = true; }
 if (pref('lang')) { $('lang').value = pref('lang'); $('impLang').value = pref('lang'); }
 $('mic').checked = pref('mic') === '1';
 sourceHint();
 resetSession(); render();
+showView('home');
 loadConfig().catch(() => {});
 pollImport();
 health();

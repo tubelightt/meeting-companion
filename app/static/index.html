@@ -1,186 +1,253 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="tape" data-mode="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Meeting Companion</title>
+<script>
+  // Apply the saved theme before the page draws, so it doesn't flash the wrong colours.
+  (function () {
+    var t = 'tape', m = 'auto';
+    try { t = localStorage.getItem('mc-theme') || t; m = localStorage.getItem('mc-mode') || m; } catch (e) {}
+    if (m === 'auto') m = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    document.documentElement.dataset.theme = t; document.documentElement.dataset.mode = m;
+  })();
+</script>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<div class="app">
 
-  <!-- ============ Sidebar: navigation + library ============ -->
-  <aside class="side">
-    <div class="brand">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
-      Meeting Companion
-    </div>
-    <button class="nav sel" data-view="live" id="navRec"><span class="ndot"></span><span id="navRecText">Recorder</span></button>
-    <button class="nav" data-view="import" id="navImport"><span class="nicon">↥</span><span id="navImportText">Import a file</span></button>
-    <input class="search" id="filter" type="search" placeholder="Search titles and text" aria-label="Search transcripts">
-    <div class="files" id="files" aria-label="Saved transcripts"></div>
-    <div class="side-foot">
-      <button class="nav small" data-view="trash" id="navTrash">Trash <span class="count" id="trashCount"></span></button>
-      <button class="nav small" data-view="storage" id="navStorage">Storage</button>
-    </div>
-    <div class="sys">
-      <div class="sysrow"><span class="led" id="srvLed"></span><span id="srvText">Checking server…</span></div>
-      <div class="sysrow"><span class="led" id="brLed"></span><span id="brText">Checking Audio Bridge…</span>
-        <button class="link" id="brStart" hidden>Start</button><button class="link" id="brQuit" hidden>Stop</button></div>
-    </div>
-  </aside>
+<!-- Icons: drawn once here, used everywhere as <svg class="i"><use href="#i-name"/></svg> -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-7 9 7"/><path d="M5 10v10h5v-6h4v6h5V10"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/></symbol>
+    <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/><path d="M12 11v6M9 14h6"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M6 13l3-3 3 2 4-5M8 21h8M12 17v4"/></symbol>
+    <symbol id="i-logs" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3.4"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 4h14v10l-6 6H5z"/><path d="M13 20v-6h6M8 8h8M8 11h5"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/></symbol>
+    <symbol id="i-rename" viewBox="0 0 24 24"><path d="M4 7V5h12v2M10 5v14M7 19h6M17 9v10M15 9h4M15 19h4"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.8l7.6-3.6M8.2 13.2l7.6 3.6"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.2"/></symbol>
+    <symbol id="i-restore" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.5-5.8M4 4v4h4"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5M4 20h16"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+    <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.2 0 1.8-.9 1.5-2-.4-1.3.4-2.5 1.8-2.5H18a3 3 0 0 0 3-3C21 7.6 17 3 12 3z"/><path d="M7.5 11h.01M10 7h.01M15 7h.01" stroke-width="2.6"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  </defs>
+</svg>
 
-  <main>
-    <!-- ============ Recorder ============ -->
-    <section class="view" id="live">
-      <div class="bar">
-        <input class="title" id="title" placeholder="Untitled meeting" maxlength="60" aria-label="Meeting name">
-        <div class="bar-right">
-          <div class="meter" id="meter" title="Audio level" hidden><i id="level"></i></div>
-          <span class="clock" id="clock" hidden>00:00</span>
-          <button class="rec" id="recBtn"><span class="ico"></span><span id="recLabel">Start recording</span></button>
-        </div>
-      </div>
+<div class="win">
+  <!-- ============ Title bar (Windows 95 theme only) + menu bar ============ -->
+  <div class="titlebar"><svg class="i"><use href="#i-mic"/></svg><span id="winTitle">Meeting Companion</span></div>
+  <nav class="menubar" id="menubar">
+    <span class="brand"><svg class="i"><use href="#i-mic"/></svg>Meeting Companion</span>
+    <button data-menu="file">File</button>
+    <button data-menu="view">View</button>
+    <button data-menu="tools">Tools</button>
+    <button data-menu="help">Help</button>
+  </nav>
 
-      <div class="setup" id="setup">
-        <div class="field">
-          <span class="lbl">Audio source</span>
-          <div class="seg" role="radiogroup" aria-label="Audio source">
-            <label><input type="radio" name="source" value="bridge" checked><span>Laptop audio</span></label>
-            <label><input type="radio" name="source" value="share"><span>Share a tab</span></label>
+  <div class="app">
+    <!-- ============ Sidebar: navigation + library ============ -->
+    <aside class="side">
+      <button class="nav" data-view="home"><svg class="i"><use href="#i-home"/></svg><span>Home</span></button>
+      <button class="nav" data-view="live" id="navRec"><svg class="i"><use href="#i-mic"/></svg><span id="navRecText">Recorder</span><span class="ndot"></span></button>
+      <button class="nav" data-view="import" id="navImport"><svg class="i"><use href="#i-upload"/></svg><span id="navImportText">Import a file</span></button>
+      <label class="search"><svg class="i"><use href="#i-search"/></svg><input id="filter" type="search" placeholder="Search titles and text" aria-label="Search transcripts"></label>
+      <div class="files" id="files" aria-label="Saved transcripts"></div>
+      <button class="nav trash-nav" data-view="trash" id="navTrash" title="Trash · drop a transcript here to delete it">
+        <svg class="i"><use href="#i-trash"/></svg><span>Trash</span><span class="count" id="trashCount"></span></button>
+    </aside>
+
+    <main>
+      <!-- ============ Home ============ -->
+      <section class="view" id="home">
+        <div class="page home">
+          <h1 id="hello">Hello</h1>
+          <p class="sub">Everything you record stays on this laptop.</p>
+          <div class="home-live" id="homeLive" hidden>
+            <span class="ndot on"></span><b id="homeLiveText">Recording now</b>
+            <button class="btn primary" data-go="live">Open the recorder</button>
           </div>
-          <p class="hint" id="sourceHint"></p>
+          <div class="tiles">
+            <button class="tile rec-tile" data-go="live"><svg class="i"><use href="#i-mic"/></svg><b>New recording</b><small>Laptop audio or a browser tab</small></button>
+            <button class="tile" data-go="import"><svg class="i"><use href="#i-upload"/></svg><b>Import a file</b><small>Audio or video, up to 2 GB</small></button>
+          </div>
+          <div class="home-cols">
+            <div><h3>Ready check</h3><ul class="checks" id="homeChecks"></ul></div>
+            <div><h3>Recent</h3><div id="homeRecent"></div></div>
+          </div>
         </div>
-        <div class="field">
-          <label class="lbl" for="lang">Language</label>
-          <select id="lang" class="lang-select">
-            <option value="en">English</option>
-            <option value="auto">Hindi + English (auto)</option>
-            <option value="hi">Hindi</option>
-            <option value="translate">Translate everything to English</option>
-          </select>
-          <p class="hint">Pick the main language. Auto is slower and can guess wrong.</p>
+      </section>
+
+      <!-- ============ Recorder ============ -->
+      <section class="view" id="live" hidden>
+        <div class="bar">
+          <input class="title" id="title" placeholder="Untitled meeting" maxlength="60" aria-label="Meeting name">
+          <div class="bar-right">
+            <div class="meter" id="meter" title="Audio level" hidden><i id="level"></i></div>
+            <span class="clock" id="clock" hidden>00:00</span>
+            <button class="rec" id="recBtn"><span class="ico"></span><span id="recLabel">Start recording</span></button>
+          </div>
         </div>
-        <div class="field">
-          <label class="lbl" for="model">Accuracy</label>
-          <select id="model" class="model-select"></select>
-          <p class="hint" id="modelHint"></p>
-        </div>
-        <div class="field">
-          <label class="switch"><input type="checkbox" id="mic"><span class="knob"></span>Include my microphone</label>
-          <p class="hint">Adds your own voice. Use headphones to avoid echo.</p>
-        </div>
-      </div>
 
-      <ol class="steps" id="steps" hidden>
-        <li data-step="audio" data-s="wait"><span class="mark"></span><div class="txt"><b>Audio</b><small></small></div></li>
-        <li data-step="model" data-s="wait"><span class="mark"></span><div class="txt"><b>Model</b><small></small><div class="prog" hidden><i></i></div></div></li>
-        <li data-step="listen" data-s="wait"><span class="mark"></span><div class="txt"><b>Recording</b><small></small></div></li>
-        <li data-step="save" data-s="wait"><span class="mark"></span><div class="txt"><b>Saved</b><small></small><div class="prog" hidden><i></i></div><button class="link" id="openSaved" hidden>Open transcript</button></div></li>
-      </ol>
-      <div class="notice" id="notice" hidden></div>
-
-      <div class="markbar" id="markbar" hidden>
-        <button class="btn" id="bookmarkBtn" title="Mark this moment">★ Bookmark</button>
-        <input id="noteInput" maxlength="300" placeholder="Type a note for the transcript and press Enter">
-        <label class="devpick" id="devPick" hidden>From <select id="devSelect" aria-label="Audio device"></select></label>
-      </div>
-
-      <div class="doc"><div class="doc-inner" id="tx"></div></div>
-      <footer class="foot"><span></span><span class="stats" id="liveStats"></span></footer>
-    </section>
-
-    <!-- ============ Transcript viewer ============ -->
-    <section class="view" id="viewer" hidden>
-      <div class="bar">
-        <div class="vhead"><h2 id="vTitle"></h2><div class="vmeta" id="vMeta"></div></div>
-        <div class="bar-right" id="vActions">
-          <select id="vFolder" aria-label="Folder" title="Folder"></select>
-          <button class="btn" id="vEdit">Edit</button>
-          <button class="btn" id="vRename">Rename</button>
-          <div class="menu-wrap">
-            <button class="btn" id="vShare" aria-haspopup="true">Share &amp; export ▾</button>
-            <div class="menu" id="shareMenu" hidden>
-              <button data-act="copy">Copy text</button>
-              <button data-act="copy-md">Copy as Markdown</button>
-              <button data-act="dl-md">Download Markdown (.md)</button>
-              <button data-act="dl-txt">Download text (.txt)</button>
-              <hr>
-              <button data-act="obsidian">Open in Obsidian</button>
-              <button data-act="notion">Copy for Notion</button>
-              <button data-act="ai">Copy for an AI summary</button>
-              <button data-act="share" id="shareNative" hidden>Share with another app…</button>
+        <div class="setup" id="setup">
+          <div class="field">
+            <span class="lbl">Audio source</span>
+            <div class="seg" role="radiogroup" aria-label="Audio source">
+              <label><input type="radio" name="source" value="bridge" checked><span>Laptop audio</span></label>
+              <label><input type="radio" name="source" value="share"><span>Share a tab</span></label>
             </div>
+            <p class="hint" id="sourceHint"></p>
           </div>
-          <button class="btn quiet-danger" id="vDelete">Delete</button>
+          <div class="field">
+            <label class="lbl" for="lang">Language</label>
+            <select id="lang" class="lang-select"></select>
+            <p class="hint">Pick the main language. Auto is slower and can guess wrong.</p>
+          </div>
+          <div class="field">
+            <label class="lbl" for="model">Accuracy</label>
+            <select id="model" class="model-select"></select>
+            <p class="hint" id="modelHint"></p>
+          </div>
+          <div class="field">
+            <label class="switch"><input type="checkbox" id="mic"><span class="knob"></span>Include my microphone</label>
+            <p class="hint">Adds your own voice. Use headphones to avoid echo.</p>
+          </div>
         </div>
-        <div class="bar-right" id="vEditActions" hidden>
-          <span class="hint">Editing. Nothing changes until you click Save.</span>
-          <button class="btn" id="vCancel">Cancel</button>
-          <button class="btn primary" id="vSave">Save</button>
+
+        <ol class="steps" id="steps" hidden>
+          <li data-step="audio" data-s="wait"><span class="mark"></span><div class="txt"><b>Audio</b><small></small></div></li>
+          <li data-step="model" data-s="wait"><span class="mark"></span><div class="txt"><b>Model</b><small></small><div class="prog" hidden><i></i></div></div></li>
+          <li data-step="listen" data-s="wait"><span class="mark"></span><div class="txt"><b>Recording</b><small></small></div></li>
+          <li data-step="save" data-s="wait"><span class="mark"></span><div class="txt"><b>Saved</b><small></small><div class="prog" hidden><i></i></div><button class="link" id="openSaved" hidden>Open transcript</button></div></li>
+        </ol>
+        <div class="notice" id="notice" hidden></div>
+
+        <div class="markbar" id="markbar" hidden>
+          <button class="ibtn" id="bookmarkBtn" title="Bookmark this moment" aria-label="Bookmark this moment"><svg class="i"><use href="#i-star"/></svg></button>
+          <label class="note-in"><svg class="i"><use href="#i-note"/></svg><input id="noteInput" maxlength="300" placeholder="Type a note for the transcript and press Enter"></label>
+          <label class="devpick" id="devPick" hidden title="Audio device"><select id="devSelect" aria-label="Audio device"></select></label>
         </div>
-      </div>
-      <div class="doc" id="vDoc"><div class="doc-inner" id="vtx"></div></div>
-      <textarea class="editor" id="vEditor" hidden spellcheck="true" aria-label="Transcript text"></textarea>
-      <footer class="foot">
+
+        <div class="doc"><div class="doc-inner" id="tx"></div></div>
+      </section>
+
+      <!-- ============ Transcript viewer ============ -->
+      <section class="view" id="viewer" hidden>
+        <div class="bar">
+          <div class="vhead"><h2 id="vTitle"></h2><div class="vmeta" id="vMeta"></div></div>
+          <div class="bar-right" id="vActions">
+            <label class="folder-pick" title="Folder"><svg class="i"><use href="#i-folder"/></svg><select id="vFolder" aria-label="Folder"></select></label>
+            <button class="ibtn" id="vEdit" title="Edit the text" aria-label="Edit"><svg class="i"><use href="#i-edit"/></svg></button>
+            <button class="ibtn" id="vRename" title="Rename" aria-label="Rename"><svg class="i"><use href="#i-rename"/></svg></button>
+            <button class="ibtn" id="vShare" title="Share and export" aria-label="Share and export" aria-haspopup="true"><svg class="i"><use href="#i-share"/></svg></button>
+            <button class="ibtn danger" id="vDelete" title="Move to Trash" aria-label="Move to Trash"><svg class="i"><use href="#i-trash"/></svg></button>
+          </div>
+          <div class="bar-right" id="vEditActions" hidden>
+            <span class="hint">Editing. Nothing changes until you click Save.</span>
+            <button class="btn" id="vCancel">Cancel</button>
+            <button class="btn primary" id="vSave">Save</button>
+          </div>
+        </div>
+        <div class="doc" id="vDoc"><div class="doc-inner" id="vtx"></div></div>
+        <textarea class="editor" id="vEditor" hidden spellcheck="true" aria-label="Transcript text"></textarea>
         <div class="player" id="player" hidden>
-          <button class="play" id="playBtn" aria-label="Play"></button>
+          <button class="ibtn play" id="playBtn" aria-label="Play"><svg class="i"><use href="#i-play"/></svg></button>
           <span class="ptime" id="pCur">0:00</span>
           <div class="track" id="track" title="Click to jump"><div class="fill" id="pFill"></div><div id="ticks"></div></div>
           <span class="ptime" id="pDur">0:00</span>
           <button class="btn small" id="speedBtn" title="Playback speed">1×</button>
         </div>
-        <span class="stats" id="vStats"></span>
-      </footer>
-      <audio id="audio" preload="metadata"></audio>
-    </section>
+        <audio id="audio" preload="metadata"></audio>
+      </section>
 
-    <!-- ============ Import ============ -->
-    <section class="view" id="import" hidden>
-      <div class="bar"><div class="vhead"><h2>Import a file</h2><div class="vmeta">Transcribe a recording you already have</div></div></div>
-      <div class="page">
-        <label class="drop" id="drop">
-          <input type="file" id="fileInput" accept="audio/*,video/*" hidden>
-          <b id="dropTitle">Drop an audio or video file here</b>
-          <span id="dropHint">or click to choose one · mp3, m4a, wav, mp4, mkv and more · up to 2 GB</span>
-        </label>
-        <div class="setup flat">
-          <div class="field"><label class="lbl" for="impTitle">Name</label><input id="impTitle" class="input" maxlength="60" placeholder="Uses the file name if empty"></div>
-          <div class="field"><label class="lbl" for="impLang">Language</label><select id="impLang" class="lang-select"></select></div>
-          <div class="field"><label class="lbl" for="impModel">Accuracy</label><select id="impModel" class="model-select"></select></div>
+      <!-- ============ Import ============ -->
+      <section class="view" id="import" hidden>
+        <div class="bar"><div class="vhead"><h2>Import a file</h2><div class="vmeta">Transcribe a recording you already have</div></div></div>
+        <div class="page">
+          <label class="drop" id="drop">
+            <input type="file" id="fileInput" accept="audio/*,video/*" hidden>
+            <svg class="i big"><use href="#i-upload"/></svg>
+            <b id="dropTitle">Drop an audio or video file here</b>
+            <span id="dropHint">or click to choose one · mp3, m4a, wav, mp4, mkv and more · up to 2 GB</span>
+          </label>
+          <div class="setup flat">
+            <div class="field"><label class="lbl" for="impTitle">Name</label><input id="impTitle" class="input" maxlength="60" placeholder="Uses the file name if empty"></div>
+            <div class="field"><label class="lbl" for="impLang">Language</label><select id="impLang" class="lang-select"></select></div>
+            <div class="field"><label class="lbl" for="impModel">Accuracy</label><select id="impModel" class="model-select"></select></div>
+          </div>
+          <button class="btn primary big" id="importBtn" disabled>Transcribe</button>
+          <div class="job" id="job" hidden>
+            <div class="txt"><b id="jobTitle"></b><small id="jobStep"></small><div class="prog"><i id="jobBar"></i></div></div>
+            <button class="btn" id="jobCancel">Cancel</button>
+            <button class="btn primary" id="jobOpen" hidden>Open transcript</button>
+          </div>
+          <p class="hint">Imports can't run during a live recording, so they never slow one down. The uploaded file is deleted
+            once it's transcribed; the transcript and a compressed copy of the audio are kept.</p>
         </div>
-        <button class="btn primary big" id="importBtn" disabled>Transcribe</button>
-        <div class="job" id="job" hidden>
-          <div class="txt"><b id="jobTitle"></b><small id="jobStep"></small><div class="prog"><i id="jobBar"></i></div></div>
-          <button class="btn" id="jobCancel">Cancel</button>
-          <button class="btn primary" id="jobOpen" hidden>Open transcript</button>
+      </section>
+
+      <!-- ============ Trash ============ -->
+      <section class="view" id="trash" hidden>
+        <div class="bar">
+          <div class="vhead"><h2>Trash</h2><div class="vmeta">Deleted transcripts are kept for 10 days, then removed for good.</div></div>
+          <div class="bar-right"><button class="btn quiet-danger" id="emptyTrash">Empty trash</button></div>
         </div>
-        <p class="hint">Imports can't run during a live recording, so they never slow one down. The uploaded file is deleted
-          once it's transcribed; the transcript and a compressed copy of the audio are kept.</p>
-      </div>
-    </section>
+        <div class="page" id="trashList"></div>
+      </section>
 
-    <!-- ============ Trash ============ -->
-    <section class="view" id="trash" hidden>
-      <div class="bar">
-        <div class="vhead"><h2>Trash</h2><div class="vmeta">Deleted transcripts are kept for 10 days, then removed for good.</div></div>
-        <div class="bar-right"><button class="btn quiet-danger" id="emptyTrash">Empty trash</button></div>
-      </div>
-      <div class="page" id="trashList"></div>
-    </section>
+      <!-- ============ Monitor ============ -->
+      <section class="view" id="monitor" hidden>
+        <div class="bar"><div class="vhead"><h2>Monitor</h2><div class="vmeta">Memory, processor and disk space. Updates every few seconds.</div></div></div>
+        <div class="page" id="monitorBody"></div>
+      </section>
 
-    <!-- ============ Storage ============ -->
-    <section class="view" id="storage" hidden>
-      <div class="bar"><div class="vhead"><h2>Storage</h2><div class="vmeta">Space used on this laptop</div></div></div>
-      <div class="page" id="storageBody"></div>
-    </section>
-  </main>
+      <!-- ============ Logs ============ -->
+      <section class="view" id="logs" hidden>
+        <div class="bar">
+          <div class="vhead"><h2>Logs</h2><div class="vmeta">Recent messages from the app and the Audio Bridge. Meeting text is never logged.</div></div>
+          <div class="bar-right">
+            <label class="switch small"><input type="checkbox" id="logProblems"><span class="knob"></span>Only problems</label>
+            <button class="ibtn" id="logCopy" title="Copy the logs" aria-label="Copy the logs"><svg class="i"><use href="#i-copy"/></svg></button>
+          </div>
+        </div>
+        <div class="page wide" id="logBody"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ============ Status bar ============ -->
+  <footer class="statusbar">
+    <span class="sb"><span class="led" id="srvLed"></span><span id="srvText">Checking the app…</span></span>
+    <span class="sb"><span class="led" id="brLed"></span><span id="brText">Checking the Audio Bridge…</span>
+      <button class="link" id="brStart" hidden>Start</button><button class="link" id="brQuit" hidden>Stop</button></span>
+    <span class="sb grow"></span>
+    <span class="sb" id="sbStats"></span>
+    <span class="sb" id="sbMem" title="Memory used by Meeting Companion"></span>
+  </footer>
 </div>
+
+<div class="menu" id="menu" role="menu" hidden></div>
 
 <dialog id="dlg">
   <form method="dialog">
     <h3 id="dlgTitle"></h3>
-    <p id="dlgText"></p>
+    <div id="dlgText"></div>
     <input id="dlgInput" class="input" maxlength="60" hidden>
     <div class="dlg-actions">
       <button class="btn primary" value="ok" id="dlgOk">OK</button>
@@ -188,7 +255,7 @@
     </div>
   </form>
 </dialog>
-<div class="toast" id="toast" hidden></div>
+<div class="toast" id="toast" hidden><span id="toastText"></span><button class="link" id="toastAct" hidden></button></div>
 
 <script src="/static/app.js"></script>
 </body>
