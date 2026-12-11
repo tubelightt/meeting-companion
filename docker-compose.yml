@@ -10,4 +10,5 @@ services:
     volumes:
       - ./models:/models                    # model downloaded once, kept here
       - ./transcripts:/data/transcripts     # your saved .txt transcripts
+      - ./recordings:/data/recordings       # meeting audio (.ogg), about 9 MB per hour
     restart: unless-stopped
