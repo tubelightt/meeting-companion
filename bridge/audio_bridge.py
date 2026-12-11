@@ -1,28 +1,41 @@
-﻿"""Audio Bridge - streams this laptop's speaker output to the Meeting Companion page.
+﻿"""Audio Bridge - records this laptop's sound and sends it to Meeting Companion.
 
 Windows can record whatever is playing on the speakers/headphones ("WASAPI loopback").
-This runs on Windows (not in Docker, which can't reach your sound card) and serves that
-sound as 16 kHz mono PCM on ws://127.0.0.1:8765. The page picks it up when the audio
-source is set to "Laptop audio". No screen sharing is involved, so presenting in
-Meet/Teams/Zoom doesn't affect it.
+Docker can't reach the sound card, so this small program runs on Windows. When the page
+starts a recording, the bridge connects straight to the Meeting Companion app and streams
+the sound there, so closing or reloading the browser tab doesn't stop the recording.
 
-Only the Meeting Companion page (localhost:8000) is allowed to connect, so other
-websites can't listen in.
+The page controls it through ws://127.0.0.1:8765/<command>:
+  /ping      is it running, is it recording, from which device
+  /start     start recording for a session        (?session=ID&mic=1)
+  /devices   list the output devices, including ones plugged in just now
+  /switch    record from another device            (?device=NAME)
+  /quit      close the bridge (refused while recording)
+
+Only the Meeting Companion page may connect, so other websites can't listen in.
 """
 
 import asyncio
+import json
+import subprocess
+import sys
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 import pyaudiowpatch as pyaudio
+from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
 HOST, PORT = "127.0.0.1", 8765
+APP_AUDIO_URL = "ws://127.0.0.1:8000/ws/audio?session="
 OUT_SR = 16000
-CHUNK_S = 0.1  # send every 100 ms
+CHUNK_S = 0.1                      # send every 100 ms
 ALLOWED_ORIGINS = ["http://localhost:8000", "http://127.0.0.1:8000"]
 
+
+# ---------------------------------------------------------------- audio capture
 
 class Resampler:
     """Stateful mono resampler: boxcar low-pass + linear interpolation."""
@@ -48,95 +61,203 @@ class Resampler:
         return out
 
 
-class Capture:
-    """Records the default output device in a background thread."""
+class Source:
+    """One input device, turned into 16 kHz mono in a background thread."""
 
-    def __init__(self):
+    def __init__(self, pa, dev):
         self.lock = threading.Lock()
-        self.chunks: list[np.ndarray] = []
-        self.pa = pyaudio.PyAudio()
-        dev = self.pa.get_default_wasapi_loopback()
-        self.name = dev["name"]
+        self.chunks: list = []
         ch, sr = dev["maxInputChannels"], int(dev["defaultSampleRate"])
         rs = Resampler(sr, OUT_SR)
 
-        def cb(data, frames, _t, _s):
-            x = np.frombuffer(data, dtype=np.float32).reshape(-1, ch).mean(axis=1)
-            y = rs(x)
+        def callback(data, frames, _t, _s):
+            y = rs(np.frombuffer(data, dtype=np.float32).reshape(-1, ch).mean(axis=1))
             with self.lock:
                 self.chunks.append(y)
             return None, pyaudio.paContinue
 
-        self.stream = self.pa.open(format=pyaudio.paFloat32, channels=ch, rate=sr, input=True,
-                                   input_device_index=dev["index"], frames_per_buffer=int(sr * 0.02),
-                                   stream_callback=cb)
+        self.stream = pa.open(format=pyaudio.paFloat32, channels=ch, rate=sr, input=True,
+                              input_device_index=dev["index"], frames_per_buffer=int(sr * 0.02),
+                              stream_callback=callback)
 
-    def take(self) -> np.ndarray:
+    def take(self, n: int) -> np.ndarray:
         with self.lock:
-            chunks, self.chunks = self.chunks, []
-        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+            buf = np.concatenate(self.chunks) if self.chunks else np.zeros(0, dtype=np.float32)
+            rest = buf[n:][-OUT_SR // 2:]    # keep at most 0.5 s extra, so a fast device can't drift ahead
+            self.chunks = [rest] if len(rest) else []
+        return buf[:n]
 
     def close(self):
         try:
             self.stream.stop_stream()
             self.stream.close()
-        finally:
+        except Exception:
+            pass
+
+
+class Capture:
+    """The laptop's sound (and optionally the microphone), mixed into one 16 kHz stream."""
+
+    def __init__(self, device_name=None, mic=False):
+        self.pa = pyaudio.PyAudio()     # a fresh instance also sees devices plugged in since the last one
+        try:
+            dev = self.pa.get_default_wasapi_loopback()
+            for d in self.pa.get_loopback_device_info_generator():
+                if d["name"] == device_name:
+                    dev = d
+            self.name = dev["name"]
+            self.sources = [Source(self.pa, dev)]
+            if mic:
+                try:
+                    self.sources.append(Source(self.pa, self.pa.get_default_input_device_info()))
+                except Exception as e:
+                    print("Microphone not available:", e, flush=True)
+        except Exception:
             self.pa.terminate()
+            raise
+
+    def take(self, n: int) -> np.ndarray:
+        out = np.zeros(n, dtype=np.float32)
+        for src in self.sources:
+            x = src.take(n)
+            out[:len(x)] += x               # Windows sends nothing while nothing plays: that stays silence
+        return np.clip(out, -1, 1)
+
+    def alive(self) -> bool:
+        return self.sources[0].stream.is_active()
+
+    def close(self):
+        for src in self.sources:
+            src.close()
+        self.pa.terminate()
 
 
-busy = False
+def list_devices() -> dict:
+    pa = pyaudio.PyAudio()
+    try:
+        return {"devices": [d["name"] for d in pa.get_loopback_device_info_generator()],
+                "default": pa.get_default_wasapi_loopback()["name"]}
+    finally:
+        pa.terminate()
 
 
-async def handler(ws):
-    global busy
-    if ws.request.path == "/ping":   # the page checking whether the bridge is running
-        await ws.close()
-        return
-    if busy:
-        await ws.close(1013, "Already streaming to another page")
-        return
-    busy = True
+def list_devices_fresh() -> dict:
+    """While recording, this process can't refresh its device list, so ask a new process."""
+    r = subprocess.run([sys.executable, __file__, "--list-devices"], capture_output=True, text=True,
+                       timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return json.loads(r.stdout)
+
+
+# ---------------------------------------------------------------- recording
+
+state = {"recording": False, "device": None, "lost": False, "switch_to": None}
+
+
+async def record(session_id: str, mic: bool, started: asyncio.Future):
+    """Streams sound to the app until the app ends the session."""
     cap = None
     try:
-        cap = Capture()
-        print(f"Streaming '{cap.name}' to the page...  (Ctrl+C to quit)", flush=True)
-        t0, sent = time.monotonic(), 0
-        while True:
-            await asyncio.sleep(CHUNK_S)
-            x = cap.take()
-            # Windows sends nothing while nothing is playing: fill those gaps with
-            # silence so pause detection and timestamps keep real time.
-            due = int((time.monotonic() - t0) * OUT_SR) - sent
-            if len(x) < due:
-                x = np.concatenate([x, np.zeros(due - len(x), dtype=np.float32)])
-            if len(x):
-                sent += len(x)
-                await ws.send((np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes())
-    except Exception as e:  # client closed, or device problem
-        if "close" not in type(e).__name__.lower() and "ConnectionClosed" not in repr(e):
+        cap = Capture(None, mic)
+        async with connect(APP_AUDIO_URL + session_id, max_size=None) as app:
+            state.update(recording=True, device=cap.name, lost=False)
+            started.set_result(None)
+            print(f"Recording '{cap.name}'...", flush=True)
+            t0, sent = time.monotonic(), 0
+            while True:
+                await asyncio.sleep(CHUNK_S)
+                if state["switch_to"]:
+                    name, state["switch_to"] = state["switch_to"], None
+                    cap.close()
+                    try:
+                        cap = Capture(name, mic)
+                    except Exception:
+                        cap = Capture(None, mic)        # the device vanished: use the default one
+                    state.update(device=cap.name, lost=False)
+                    print(f"Switched to '{cap.name}'", flush=True)
+                if not cap.alive():
+                    state["lost"] = True                # unplugged: keep sending silence until switched
+                # send exactly as much audio as real time has passed, so timestamps stay right
+                due = int((time.monotonic() - t0) * OUT_SR) - sent
+                if due > 0:
+                    sent += due
+                    x = cap.take(due) if not state["lost"] else np.zeros(due, dtype=np.float32)
+                    await app.send((x * 32767).astype(np.int16).tobytes())
+    except Exception as e:
+        if not started.done():
+            started.set_result(f"Could not start recording: {e}")
+        elif "ConnectionClosed" not in type(e).__name__:
             print("Stopped:", e, flush=True)
-            try:
-                await ws.close(1011, str(e)[:100])
-            except Exception:
-                pass
     finally:
         if cap:
             cap.close()
-        busy = False
-        print("Page disconnected. Waiting for the next Start...", flush=True)
+        state.update(recording=False, device=None, lost=False, switch_to=None)
+        print("Recording finished. Waiting for the next Start...", flush=True)
+
+
+# ---------------------------------------------------------------- control from the page
+
+stop_bridge = None   # asyncio.Event, set by /quit
+
+
+async def handler(ws):
+    url = urlsplit(ws.request.path)
+    cmd = url.path.strip("/")
+    q = {k: v[0] for k, v in parse_qs(url.query).items()}
+    status = {"ok": True, "recording": state["recording"], "device": state["device"], "lost": state["lost"]}
+
+    if cmd in ("", "ping"):
+        reply = status
+    elif cmd == "start":
+        if state["recording"]:
+            reply = {"ok": False, "error": "The bridge is already recording"}
+        else:
+            started = asyncio.get_running_loop().create_future()
+            asyncio.create_task(record(q.get("session", ""), q.get("mic") == "1", started))
+            error = await started
+            reply = {"ok": not error, "error": error, "device": state["device"]}
+    elif cmd == "devices":
+        try:
+            reply = {**status, **(await asyncio.to_thread(list_devices_fresh))}
+        except Exception as e:
+            reply = {"ok": False, "error": f"Could not list devices: {e}"}
+    elif cmd == "switch":
+        if not state["recording"]:
+            reply = {"ok": False, "error": "Not recording"}
+        else:
+            state["switch_to"] = q.get("device", "")
+            for _ in range(30):
+                await asyncio.sleep(0.1)
+                if not state["switch_to"]:
+                    break
+            reply = {"ok": True, "device": state["device"]}
+    elif cmd == "quit":
+        if state["recording"]:
+            reply = {"ok": False, "error": "Stop the recording first"}
+        else:
+            reply = {"ok": True}
+            asyncio.get_running_loop().call_later(0.3, stop_bridge.set)
+    else:
+        reply = {"ok": False, "error": "Unknown command"}
+    await ws.send(json.dumps(reply))
 
 
 async def main():
+    global stop_bridge
+    stop_bridge = asyncio.Event()
     async with serve(handler, HOST, PORT, origins=ALLOWED_ORIGINS):
         print(f"Audio Bridge ready on ws://{HOST}:{PORT}")
-        print("Keep this window open, then in Meeting Companion choose 'Laptop audio' and click Start.", flush=True)
-        await asyncio.Future()
+        print("Keep this window open. Meeting Companion uses it when you press Start recording.", flush=True)
+        await stop_bridge.wait()
+    print("Audio Bridge closed.")
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
-    except OSError as e:
-        print(f"Could not start on port {PORT} (is the bridge already running?): {e}")
+    if "--list-devices" in sys.argv:
+        print(json.dumps(list_devices()))
+    else:
+        try:
+            asyncio.run(main())
+        except KeyboardInterrupt:
+            pass
+        except OSError as e:
+            print(f"Could not start on port {PORT} (is the bridge already running?): {e}")
