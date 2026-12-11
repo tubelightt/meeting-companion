@@ -28,9 +28,21 @@ Read this before changing any code. The goal: a small app that anyone can open, 
 | Page: recorder, library, player | `app/static/` (`index.html`, `app.css`, `app.js`) | Browser |
 | Audio Bridge: records laptop sound | `bridge/audio_bridge.py` | Windows (`audio-bridge.bat`) |
 
-`server.py` and `app.js` are split into numbered sections (listed at the top of each file).
+`server.py`, `app.js` and `app.css` are split into numbered sections (listed at the top of each file).
 Each feature lives in its own section, so new features (like AI summaries later)
 are added as a new section instead of rewriting existing code.
+
+Page conventions:
+- **Themes** (Tape deck, Windows 95, Windows 11, Paper; each light and dark) are sets of CSS variables at the
+  top of `app.css`, plus a short "theme touches" section at the end. Layout and features are the same in
+  every theme. Use the variables (`--accent`, `--rec`, `--line`, ...) in new styles, never fixed colours,
+  so a new screen works in all eight looks.
+- **Icons** are drawn once in `index.html` (`<symbol id="i-name">`) and used with `icon('name')` in `app.js`.
+  An icon-only button always has a `title` and `aria-label`.
+- **Menus** (menu bar, right-click, share) all use `openMenu()` with a plain list of items. To add an action
+  to a transcript, add it to `fileMenu()`.
+- **Logs**: call `log("...")` in the server (or the bridge) for things worth seeing on the Logs screen.
+  Never log meeting text or titles.
 
 How a recording flows: the page creates a session (`POST /api/session`); audio arrives on `/ws/audio`
 from the Audio Bridge (or from the page when sharing a tab); the page follows along on `/ws/events`.
