@@ -190,5 +190,21 @@ class SecurityTests(unittest.TestCase):
         self.assertFalse(server.is_local("evil.example:8000", None))          # DNS rebinding
 
 
+
+class MonitorTests(Base):
+    def test_logs_keep_the_latest_messages_only(self):
+        for i in range(server.LOGS.maxlen + 5):
+            server.log(f"message {i}")
+        logs = server.logs()
+        self.assertEqual(len(logs), server.LOGS.maxlen)
+        self.assertEqual(logs[-1]["msg"], f"message {server.LOGS.maxlen + 4}")
+
+    def test_monitor_reports_usage_without_failing(self):
+        result = server.monitor()
+        for key in ("memory", "memory_limit", "cpu", "model_loaded", "busy"):
+            self.assertIn(key, result)
+        self.assertIsNone(result["busy"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ Sections:
   5. Library        transcripts, recordings, folders, trash, search, edits
   6. Live session   one recording at a time; audio arrives from the Audio Bridge or the page
   7. Import         transcribe an audio or video file
-  8. Storage        disk use, deleting models
+  8. Monitor        memory, CPU, disk use, deleting models, recent log messages
 
 Everything stays on this laptop. The only internet use is the one-time model download.
 """
@@ -69,6 +69,14 @@ LINE_RE = re.compile(r"\[(\d\d):(\d\d):(\d\d)\] (.*)")
 for d in (TRANSCRIPT_DIR, RECORDING_DIR, ORIGINALS_DIR, IMPORT_DIR):
     os.makedirs(d, exist_ok=True)
 
+LOGS = collections.deque(maxlen=300)   # recent messages for the page's Logs screen (never meeting text)
+
+
+def log(msg: str, level: str = "info"):
+    LOGS.append({"t": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "level": level, "msg": msg})
+    print(f"[{level}] {msg}", flush=True)
+
+
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 app = FastAPI()
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")   # app.css, app.js
@@ -117,6 +125,8 @@ def get_model(name: str) -> WhisperModel:
     with _model_lock:
         if name not in _models:
             _models.clear()          # keep only one model in RAM
+            log(f"Loading the {name} model" + ("" if model_downloaded(name) else " (downloading it first)"))
+            t0 = time.monotonic()
             _models[name] = WhisperModel(
                 name,
                 device="cpu",
@@ -124,6 +134,7 @@ def get_model(name: str) -> WhisperModel:
                 download_root=MODEL_DIR,
                 cpu_threads=max(1, (os.cpu_count() or 8) // 2),  # hyperthreads only slow it down
             )
+            log(f"The {name} model is ready ({time.monotonic() - t0:.0f} s)")
         return _models[name]
 
 
@@ -751,6 +762,7 @@ class Session:
         try:
             model = fut.result()
         except Exception as e:
+            log(f"Model load failed: {e}", "error")
             await self.emit({"type": "fatal", "msg": f"Model load failed: {e}"})
             return
         await self.set_state("ready")
@@ -767,6 +779,7 @@ class Session:
             try:
                 segs, used = await loop.run_in_executor(None, transcribe, model, audio, self.lang, self.task, hints)
             except Exception as e:
+                log(f"Transcription error: {e}", "error")
                 await self.emit({"type": "error", "msg": f"Transcription error: {e}"})
                 continue
             for start, text in segs:
@@ -783,6 +796,7 @@ class Session:
     async def no_audio_watchdog(self):
         await asyncio.sleep(NO_AUDIO_TIMEOUT_S)
         if not self.got_audio and not self.finishing:
+            log("No audio arrived within 40 s, so the recording was stopped", "warn")
             await self.emit({"type": "error", "msg": "No audio arrived, so the recording was stopped."})
             await self.finish()
 
@@ -815,6 +829,8 @@ class Session:
                     os.remove(p)
             file = None
         session = None
+        log(f"Recording saved: {len(self.lines)} lines, {self.audio.seconds / 60:.1f} min of audio" if file
+            else "Recording ended with nothing said, so nothing was saved")
         await self.emit({"type": "done", "file": file})
         for ws in list(self.listeners):
             try:
@@ -839,6 +855,7 @@ async def start_session(body: dict = Body(...)):
     except (TypeError, ValueError):
         tz_min = 0
     session = Session(model_name, lang, task, clean_title(str(body.get("title", ""))), tz_min, source)
+    log(f"Recording started ({'Laptop audio' if source == 'bridge' else 'shared tab'}, {model_name} model, {lang})")
     return session.info()
 
 
@@ -889,6 +906,7 @@ async def ws_audio(ws: WebSocket):
     finally:
         s.producer = None
         if not s.finishing:
+            log("The audio source disconnected; saving what was recorded", "warn")
             await s.emit({"type": "source_lost"})   # the audio source stopped on its own
             await s.finish()
 
@@ -966,10 +984,13 @@ def run_import(upload_path, display_name, title, model_name, lang, task, tz_min)
                 if os.path.exists(p):
                     os.remove(p)
             job.update(state="cancelled", file=None)
+            log("Import cancelled")
         else:
             job.update(state="done", pct=100)
+            log(f"Import finished: {duration / 60:.1f} min transcribed")
     except Exception as e:
         job.update(state="error", error=str(e))
+        log(f"Import failed: {e}", "error")
     finally:
         if os.path.exists(upload_path):
             os.remove(upload_path)
@@ -1000,6 +1021,7 @@ async def import_file(request: Request, name: str = "file", title: str = "", mod
             os.remove(upload_path)
         job = None
         raise
+    log(f"Import started ({size / 1e6:.0f} MB, {model if model in ALLOWED_MODELS else DEFAULT_MODEL} model)")
     threading.Thread(target=run_import, daemon=True, args=(
         upload_path, name, title, model if model in ALLOWED_MODELS else DEFAULT_MODEL,
         lang if lang in ("auto", "hi", "en") else "auto",
@@ -1020,8 +1042,54 @@ def cancel_import():
 
 
 # =====================================================================
-# 8. Storage
+# 8. Monitor
+# Memory and CPU come from the container's own counters (Linux cgroups), so they show
+# what this app uses. The laptop's total memory is reported by the Audio Bridge.
 # =====================================================================
+
+_cpu_last = None   # (time, cpu microseconds) of the previous reading
+
+
+def read_number(path: str, key: str = None):
+    try:
+        with open(path) as f:
+            for line in f:
+                parts = line.split()
+                if key is None:
+                    return int(parts[0]) if parts[0].isdigit() else None
+                if parts[0] == key:
+                    return int(parts[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def app_usage() -> dict:
+    """Memory used by this app (like 'docker stats'), and CPU as a % of the whole laptop."""
+    global _cpu_last
+    cg = "/sys/fs/cgroup/"
+    mem = read_number(cg + "memory.current")
+    cache = read_number(cg + "memory.stat", "inactive_file") or 0
+    limit = read_number(cg + "memory.max") or (read_number("/proc/meminfo", "MemTotal:") or 0) * 1024
+    used_us, now, cpu = read_number(cg + "cpu.stat", "usage_usec"), time.monotonic(), None
+    if used_us is not None:
+        if _cpu_last and now > _cpu_last[0]:
+            cpu = round(100 * (used_us - _cpu_last[1]) / 1e6 / (now - _cpu_last[0]) / (os.cpu_count() or 1), 1)
+        _cpu_last = (now, used_us)
+    return {"memory": max(0, mem - cache) if mem is not None else None, "memory_limit": limit, "cpu": cpu,
+            "model_loaded": next(iter(_models), None)}
+
+
+@app.get("/api/monitor")
+def monitor():
+    return {**app_usage(), "busy": "recording" if session else
+            "importing" if job and job["state"] in ("uploading", "working") else None}
+
+
+@app.get("/api/logs")
+def logs():
+    return list(LOGS)
+
 
 def folder_bytes(path: str, skip_hidden: bool = False) -> int:
     total = 0
@@ -1058,4 +1126,8 @@ def delete_model(model_id: str):
         _models.pop(model_id, None)
         for d in model_dirs(model_id):
             shutil.rmtree(d, ignore_errors=True)
+    log(f"Deleted the {model_id} model")
     return {"ok": True}
+
+
+log("Meeting Companion started")

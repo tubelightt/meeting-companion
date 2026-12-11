@@ -11,11 +11,14 @@ The page controls it through ws://127.0.0.1:8765/<command>:
   /devices   list the output devices, including ones plugged in just now
   /switch    record from another device            (?device=NAME)
   /quit      close the bridge (refused while recording)
+  /stats     this laptop's memory use, and the bridge's recent log messages
 
 Only the Meeting Companion page may connect, so other websites can't listen in.
 """
 
 import asyncio
+import collections
+import ctypes
 import json
 import subprocess
 import sys
@@ -33,6 +36,27 @@ APP_AUDIO_URL = "ws://127.0.0.1:8000/ws/audio?session="
 OUT_SR = 16000
 CHUNK_S = 0.1                      # send every 100 ms
 ALLOWED_ORIGINS = ["http://localhost:8000", "http://127.0.0.1:8000"]
+
+LOGS = collections.deque(maxlen=200)   # recent messages, shown on the page's Logs screen
+
+
+def log(msg: str, level: str = "info"):
+    LOGS.append({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "level": level, "msg": msg})
+    print(msg, flush=True)             # also shown in the window when started from audio-bridge.bat
+
+
+def laptop_memory() -> dict:
+    """Total and used RAM of this laptop (Windows API, no extra library)."""
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    m = MEMORYSTATUSEX()
+    m.dwLength = ctypes.sizeof(m)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    return {"total": m.ullTotalPhys, "used": m.ullTotalPhys - m.ullAvailPhys}
 
 
 # ---------------------------------------------------------------- audio capture
@@ -111,7 +135,7 @@ class Capture:
                 try:
                     self.sources.append(Source(self.pa, self.pa.get_default_input_device_info()))
                 except Exception as e:
-                    print("Microphone not available:", e, flush=True)
+                    log(f"Microphone not available: {e}", "warn")
         except Exception:
             self.pa.terminate()
             raise
@@ -161,7 +185,7 @@ async def record(session_id: str, mic: bool, started: asyncio.Future):
         async with connect(APP_AUDIO_URL + session_id, max_size=None) as app:
             state.update(recording=True, device=cap.name, lost=False)
             started.set_result(None)
-            print(f"Recording '{cap.name}'...", flush=True)
+            log(f"Recording from '{cap.name}'" + (" + microphone" if len(cap.sources) > 1 else ""))
             t0, sent = time.monotonic(), 0
             while True:
                 await asyncio.sleep(CHUNK_S)
@@ -173,8 +197,9 @@ async def record(session_id: str, mic: bool, started: asyncio.Future):
                     except Exception:
                         cap = Capture(None, mic)        # the device vanished: use the default one
                     state.update(device=cap.name, lost=False)
-                    print(f"Switched to '{cap.name}'", flush=True)
-                if not cap.alive():
+                    log(f"Switched to '{cap.name}'")
+                if not cap.alive() and not state["lost"]:
+                    log(f"'{cap.name}' was disconnected", "warn")
                     state["lost"] = True                # unplugged: keep sending silence until switched
                 # send exactly as much audio as real time has passed, so timestamps stay right
                 due = int((time.monotonic() - t0) * OUT_SR) - sent
@@ -185,13 +210,14 @@ async def record(session_id: str, mic: bool, started: asyncio.Future):
     except Exception as e:
         if not started.done():
             started.set_result(f"Could not start recording: {e}")
+            log(f"Could not start recording: {e}", "error")
         elif "ConnectionClosed" not in type(e).__name__:
-            print("Stopped:", e, flush=True)
+            log(f"Stopped: {e}", "error")
     finally:
         if cap:
             cap.close()
         state.update(recording=False, device=None, lost=False, switch_to=None)
-        print("Recording finished. Waiting for the next Start...", flush=True)
+        log("Recording finished. Waiting for the next Start")
 
 
 # ---------------------------------------------------------------- control from the page
@@ -235,7 +261,13 @@ async def handler(ws):
             reply = {"ok": False, "error": "Stop the recording first"}
         else:
             reply = {"ok": True}
+            log("Closing (Stop was pressed on the page)")
             asyncio.get_running_loop().call_later(0.3, stop_bridge.set)
+    elif cmd == "stats":
+        try:
+            reply = {**status, "memory": laptop_memory(), "logs": list(LOGS)}
+        except Exception as e:
+            reply = {"ok": False, "error": f"Could not read memory use: {e}"}
     else:
         reply = {"ok": False, "error": "Unknown command"}
     await ws.send(json.dumps(reply))
@@ -245,7 +277,7 @@ async def main():
     global stop_bridge
     stop_bridge = asyncio.Event()
     async with serve(handler, HOST, PORT, origins=ALLOWED_ORIGINS):
-        print(f"Audio Bridge ready on ws://{HOST}:{PORT}")
+        log(f"Audio Bridge ready on ws://{HOST}:{PORT}")
         print("Keep this window open. Meeting Companion uses it when you press Start recording.", flush=True)
         await stop_bridge.wait()
     print("Audio Bridge closed.")
