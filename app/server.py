@@ -18,6 +18,7 @@ import threading
 import numpy as np
 from fastapi import Body, FastAPI, HTTPException, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from faster_whisper import WhisperModel
 
 SR = 16000
@@ -39,7 +40,10 @@ NAME_RE = re.compile(r"[\w\-]+\.txt")
 STAMP_RE = re.compile(r"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_?(.*)\.txt")
 os.makedirs(TRANSCRIPT_DIR, exist_ok=True)
 
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+
 app = FastAPI()
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")   # app.css, app.js
 _active: set = set()             # transcript files still being recorded
 _models: dict = {}
 _model_lock = threading.Lock()
@@ -127,7 +131,7 @@ def transcribe(model, audio, lang, task, prompts):
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    with open(os.path.join(os.path.dirname(__file__), "static", "index.html"), encoding="utf-8") as f:
+    with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as f:
         return f.read()
 
 

@@ -32,7 +32,7 @@ Each feature lives in its own clearly marked section, so new features (like AI s
 are added as a new section instead of rewriting existing code.
 
 ## Before saving a version
-1. Run the tests: `python -m unittest` (see `tests/`).
+1. Run the tests: `docker compose exec meeting-companion python -m unittest discover tests`
 2. Try the change in the real app.
 3. Commit with a short message saying what changed and why.
 

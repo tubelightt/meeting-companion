@@ -4,8 +4,8 @@ Built one step at a time. Each step is tested, tried in the real app, and saved 
 so any step can be undone on its own.
 
 ## Step 0 - Foundation
-- [ ] Split the page into `index.html`, `app.css`, `app.js` (same code, easier to find things).
-- [ ] Small automatic tests in `tests/` for saving, rename, trash and cleanup.
+- [x] Split the page into `index.html`, `app.css`, `app.js` (same code, easier to find things).
+- [x] Small automatic tests in `tests/` (library: list, rename, delete; trash and cleanup tests come with those features).
 
 ## Step 1 - Reliable recording
 - [ ] 1.1 Bridge sends audio straight to the app, so closing the browser tab doesn't stop recording.
@@ -36,7 +36,7 @@ so any step can be undone on its own.
 ## Step 4 - Library
 - [ ] 4.1 Search inside transcripts (plain text search, no background indexing).
 - [ ] 4.2 Export to Markdown.
-- [ ] 4.3 Share: open in Obsidian, copy for Notion or claude.ai, Windows share window.
+- [ ] 4.3 Share: open in Obsidian, copy for Notion or an AI chat site, Windows share window.
 - [ ] 4.5 Folders with drag and drop.
 - [ ] 4.6 Trash: deleted items are kept 10 days, then removed for good.
 - [ ] 4.8 Import page: drop in an audio or video file to transcribe it.
