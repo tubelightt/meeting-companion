@@ -33,7 +33,10 @@ or Follow Windows.
 4. While recording you can:
    - press the **star** to bookmark an important moment,
    - type a **note** and press Enter (it appears in the transcript in italics),
-   - switch the **audio device** in the list next to the note box. If you plug in headphones, the app asks whether to switch.
+   - switch the **audio device** in the list next to the note box. If you plug in headphones, the app asks whether to switch,
+   - turn **your microphone** on or off with the mic button (turn it off when people in your room are already in
+     the meeting, so their voices aren't recorded twice). A Bluetooth headset's mic is never used: opening it
+     switches the headset to "call" mode and mutes your headphones. The laptop's own mic is used instead.
 5. Press **Stop**, then click again to confirm. Wait until it says **Saved**.
 
 With **Laptop audio** you can close or reload the page while recording: the recording keeps going.
@@ -89,6 +92,12 @@ docker compose up -d                                     # start again
 - **The page doesn't load:** Docker Desktop isn't running. Open it and wait a minute.
 - **"Audio Bridge didn't start":** double-click `audio-bridge.bat` once, then press Start again.
 - **No sound captured:** plug in headphones *before* starting, or switch the device next to the note box.
+- **Bluetooth headphones go silent while recording:** something opened the headset's microphone (Windows then
+  switches it to call mode). Meeting Companion avoids that mic; if another app opened it, close that app or
+  reconnect the headset.
+- **Memory stays high after recording:** the speech model is unloaded 3 minutes after the last recording or
+  import. Docker's Linux VM (`vmmemWSL`) is slow to hand memory back to Windows; see the `.wslconfig` note in
+  [DEVELOPMENT.md](DEVELOPMENT.md).
 - **Something failed and you don't know why:** open Tools → Logs.
 - **Build fails with `additional privileges requested`** (Windows): `cd` into the folder with its exact
   letter case, e.g. `cd C:\Users\<you>\Downloads\meeting-companion`, and run the command again.

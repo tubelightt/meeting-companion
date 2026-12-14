@@ -12,6 +12,14 @@ Read this before changing any code. The goal: a small app that anyone can open, 
 ## Never put the live transcript at risk
 - Nothing may slow down live transcription. Heavy work (cleanup, exports, future AI features) runs only
   after Stop, or when the user clicks a button.
+- Live transcription is one pass per chunk (`LIVE` in `server.py`): no per-word confidence, no retries, and a
+  prompt that never changes during the recording (only words from the title). Feeding recent text or notes
+  back as the prompt made one garbled chunk garble the next ones, and the text fell far behind (a 26-minute
+  meeting took 35 minutes to save). Imported files use the slower, careful settings (`CAREFUL`).
+- Messages to the page are queued, never awaited, so a slow page can't hold up the audio.
+- Memory: the speech model is unloaded after 3 idle minutes. Docker Desktop's VM keeps memory it once used;
+  `%UserProfile%\.wslconfig` can cap it (`memory=6GB`) and, under `[experimental]`, return it
+  (`autoMemoryReclaim=dropCache`).
 - Never rebuild the container or restart the Audio Bridge while a recording is running.
 - Every automatic feature also has a manual way to do it.
 

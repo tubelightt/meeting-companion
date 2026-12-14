@@ -126,7 +126,7 @@
           </div>
           <div class="field">
             <label class="switch"><input type="checkbox" id="mic"><span class="knob"></span>Include my microphone</label>
-            <p class="hint">Adds your own voice. Use headphones to avoid echo.</p>
+            <p class="hint">Adds your own voice. You can also switch it on or off while recording (turn it off when others in the room are already in the meeting, so nothing is heard twice). A Bluetooth headset's mic is never used: it would mute your headphones, so the laptop's mic is used instead.</p>
           </div>
         </div>
 
@@ -140,6 +140,7 @@
 
         <div class="markbar" id="markbar" hidden>
           <button class="ibtn" id="bookmarkBtn" title="Bookmark this moment" aria-label="Bookmark this moment"><svg class="i"><use href="#i-star"/></svg></button>
+          <button class="ibtn mic-btn" id="micBtn" aria-pressed="false" title="Your microphone is off. Click to record your voice too." aria-label="Microphone"><svg class="i"><use href="#i-mic"/></svg></button>
           <label class="note-in"><svg class="i"><use href="#i-note"/></svg><input id="noteInput" maxlength="300" placeholder="Type a note for the transcript and press Enter"></label>
           <label class="devpick" id="devPick" hidden title="Audio device"><select id="devSelect" aria-label="Audio device"></select></label>
         </div>

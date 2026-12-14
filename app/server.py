@@ -15,7 +15,9 @@ Everything stays on this laptop. The only internet use is the one-time model dow
 
 import asyncio
 import collections
+import ctypes
 import datetime as dt
+import gc
 import glob
 import json
 import os
@@ -121,8 +123,13 @@ _model_lock = threading.Lock()
 _infer_lock = threading.Lock()   # one transcription at a time (CPU bound)
 
 
+MODEL_IDLE_S = 180               # unload the model this long after the last recording or import
+
+
 def get_model(name: str) -> WhisperModel:
+    global _model_used
     with _model_lock:
+        _model_used = time.monotonic()
         if name not in _models:
             _models.clear()          # keep only one model in RAM
             log(f"Loading the {name} model" + ("" if model_downloaded(name) else " (downloading it first)"))
@@ -136,6 +143,47 @@ def get_model(name: str) -> WhisperModel:
             )
             log(f"The {name} model is ready ({time.monotonic() - t0:.0f} s)")
         return _models[name]
+
+
+_model_used = 0.0
+
+
+def model_finished():
+    """A recording or import is done: the idle countdown for unloading the model starts now."""
+    global _model_used
+    _model_used = time.monotonic()
+    release_memory()
+
+
+def release_memory():
+    """Give freed memory back to the system (Python keeps it for itself otherwise)."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def unload_idle_model():
+    """A loaded model takes about 0.5 to 1.5 GB of RAM. Free it when nothing has used it for a while;
+    it loads again (in about 20 s) at the next Start, while the audio is already being recorded."""
+    busy = session or (job and job["state"] in ("uploading", "working"))
+    with _model_lock:
+        if _models and not busy and time.monotonic() - _model_used >= MODEL_IDLE_S:
+            _models.clear()
+            gc.collect()
+            release_memory()
+            log("Unloaded the speech model to free memory")
+
+
+async def idle_unloader():
+    while True:
+        await asyncio.sleep(30)
+        await asyncio.to_thread(unload_idle_model)
+
+
+@app.on_event("startup")
+async def start_background_jobs():
+    asyncio.create_task(idle_unloader())
 
 
 def model_dirs(name: str) -> list:
@@ -189,34 +237,44 @@ def segment_text(s) -> str:
             word = f"{lead}{core}(?){punct}"
         words.append(word)
     text = clean_text("".join(words) if words else s.text)
+    if text and not re.search(r"[^\W_]", text.replace("(?)", "")):
+        return NOISE                         # no letters or numbers ("____", "(?)(?)"): not real words
     if text and (s.avg_logprob < -1.0 or s.compression_ratio > 2.4):
         text = f"{UNCLEAR} {text}"
     return text
 
 
-def transcribe(model, audio, lang, task, hints):
-    """Returns ([(start_seconds, text), ...], language used)."""
+# Live: exactly one pass per chunk, so the text always keeps up with the meeting. No per-word
+# confidence (an extra pass) and no retries at higher temperature: on noisy audio the retries
+# decoded chunks up to 3 times, the text fell behind and Stop waited for the backlog. A garbled
+# chunk becomes a "noise - check audio" marker instead; the audio itself is always saved.
+LIVE = dict(beam_size=5, temperature=0.0, word_timestamps=False)
+# Imported files: nobody is waiting live, so take the slower, more careful settings.
+CAREFUL = dict(beam_size=5, temperature=[0.0, 0.2, 0.4], word_timestamps=True)
+
+
+def transcribe(model, audio, lang, task, prompt=""):
+    """One live chunk. Returns ([(start_seconds, text), ...], language used)."""
     with _infer_lock:
         language = lang if lang in ("hi", "en") else pick_language(model, audio)
         segments, _ = model.transcribe(
             audio,
             language=language,
             task=task,
-            beam_size=5,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
             condition_on_previous_text=False,
-            initial_prompt=hints.get(language) or None,
-            temperature=[0.0, 0.2, 0.4],
-            word_timestamps=True,          # gives per-word confidence (about 5% slower)
+            initial_prompt=prompt or None,
+            **LIVE,
         )
         return [(s.start, t) for s in segments if (t := segment_text(s))], language
 
 
-def hint_prompt(title: str, notes: str, recent: str) -> str:
-    """Words from the title and notes help the model spell names; recent text keeps context."""
-    glossary = " ".join(dict.fromkeys(re.findall(r"[A-Za-z][A-Za-z\-]{2,}", f"{title} {notes}")))
-    return (f"Glossary: {glossary}. " if glossary else "") + recent[-200:]
+def hint_prompt(title: str) -> str:
+    """Words from the title help the model spell names. Fixed for the whole recording:
+    earlier text is not fed back, because one garbled chunk then garbled the following ones."""
+    glossary = " ".join(dict.fromkeys(re.findall(r"[A-Za-z][A-Za-z\-]{2,}", title)))
+    return f"Glossary: {glossary}." if glossary else ""
 
 
 # =====================================================================
@@ -407,13 +465,14 @@ def purge_old_trash():
     with _library_lock:
         lib = load_library()
         limit = utc_now() - dt.timedelta(days=TRASH_DAYS)
-        for name, when in list(lib["trash"].items()):
-            if parse_when(when) < limit:
-                for p in related_paths(name, TRASH):
-                    if os.path.exists(p):
-                        os.remove(p)
-                del lib["trash"][name]
-        save_library(lib)
+        old = [name for name, when in lib["trash"].items() if parse_when(when) < limit]
+        for name in old:
+            for p in related_paths(name, TRASH):
+                if os.path.exists(p):
+                    os.remove(p)
+            del lib["trash"][name]
+        if old:
+            save_library(lib)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -428,15 +487,28 @@ def config():
             "models": [{"id": m, "downloaded": model_downloaded(m), "bytes": MODEL_BYTES[m]} for m in ALLOWED_MODELS]}
 
 
+_line_counts: dict = {}   # name -> (modified time, size, lines): the page asks every few seconds
+
+
+def line_count(name: str) -> int:
+    path = os.path.join(TRANSCRIPT_DIR, name)
+    st = os.stat(path)
+    cached = _line_counts.get(name)
+    if cached and cached[:2] == (st.st_mtime_ns, st.st_size):
+        return cached[2]
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        n = sum(1 for ln in fh if ln.startswith("[") and ln[11:13] != ">>")   # skip notes
+    _line_counts[name] = (st.st_mtime_ns, st.st_size, n)
+    return n
+
+
 @app.get("/api/transcripts")
 def list_transcripts():
     purge_old_trash()
     lib = load_library()
     out = []
     for f in sorted((f for f in os.listdir(TRANSCRIPT_DIR) if NAME_RE.fullmatch(f)), reverse=True):
-        with open(os.path.join(TRANSCRIPT_DIR, f), encoding="utf-8", errors="replace") as fh:
-            lines = sum(1 for ln in fh if ln.startswith("[") and ln[11:13] != ">>")   # skip notes
-        out.append({"name": f, "title": title_of(f), "started": started_of(f), "lines": lines,
+        out.append({"name": f, "title": title_of(f), "started": started_of(f), "lines": line_count(f),
                     "folder": lib["files"].get(f, ""), "active": bool(session and session.file == f),
                     "audio": os.path.exists(related_paths(f)[1])})
     return {"files": out, "folders": lib["folders"]}
@@ -678,9 +750,8 @@ class Session:
             write_header(f, self.started, model_name, lang, task, self.audio_start, source)
         self.audio = AudioWriter(related_paths(self.file)[1])
         self.lines = []                      # every line so far, for pages that join later
-        self.notes = ""                      # typed notes, used as spelling hints
         self.state, self.pct, self.backlog = "waiting", 0, 0
-        self.listeners: set = set()
+        self.listeners: set = set()          # one message queue per open page
         self.producer = None                 # the websocket sending audio
         self.got_audio = False
         self.finishing = False
@@ -697,17 +768,22 @@ class Session:
                 "elapsed": time.monotonic() - self.started_mono, "state": self.state, "pct": self.pct,
                 "backlog": self.backlog, "lines": self.lines, "finishing": self.finishing}
 
-    async def emit(self, msg: dict):
+    def emit(self, msg: dict):
+        """Queue a message for every open page. Never waits: a slow or frozen page
+        must not hold up the incoming audio or the transcription."""
         text = json.dumps(msg, ensure_ascii=False)
-        for ws in list(self.listeners):
+        for q in list(self.listeners):
             try:
-                await ws.send_text(text)
-            except Exception:
-                self.listeners.discard(ws)
+                q.put_nowait(text)
+            except asyncio.QueueFull:            # that page stopped reading: close its connection,
+                self.listeners.discard(q)        # so it reconnects and gets a fresh snapshot
+                while not q.empty():
+                    q.get_nowait()
+                q.put_nowait(None)
 
-    async def set_state(self, state, pct=0):
+    def set_state(self, state, pct=0):
         self.state, self.pct = state, pct
-        await self.emit({"type": "status", "state": state, "pct": pct})
+        self.emit({"type": "status", "state": state, "pct": pct})
 
     def append_line(self, time_text, kind, text):
         line = {"time": time_text, "kind": kind, "text": text}
@@ -724,9 +800,7 @@ class Session:
 
     async def add_mark(self, kind, text):
         line = self.append_line(clock_text(self.started, time.monotonic() - self.started_mono), kind, text)
-        if kind == "note":
-            self.notes = (self.notes + " " + text)[-300:]
-        await self.emit({"type": "line", **line})
+        self.emit({"type": "line", **line})
 
     async def feed(self, data: bytes):
         pcm = np.frombuffer(data, dtype=np.int16)
@@ -736,107 +810,112 @@ class Session:
         try:
             self.audio.write(pcm)
         except Exception as e:
-            await self.emit({"type": "error", "msg": f"Audio could not be saved: {e}"})
+            self.emit({"type": "error", "msg": f"Audio could not be saved: {e}"})
         x = pcm.astype(np.float32) / 32768.0
         for chunk in self.detector.feed(x):
             self.queue.put_nowait(chunk)
         now = time.monotonic()
         if now - self.last_level > 0.2:            # level meter, 5 times a second
             self.last_level = now
-            await self.emit({"type": "level", "v": float(np.sqrt(np.mean(x * x)))})
+            self.emit({"type": "level", "v": float(np.sqrt(np.mean(x * x)))})
 
     async def run_worker(self):
         loop = asyncio.get_running_loop()
         downloading = not model_downloaded(self.model_name)
-        await self.set_state("downloading" if downloading else "loading")
+        self.set_state("downloading" if downloading else "loading")
         fut = loop.run_in_executor(None, get_model, self.model_name)
         while not fut.done():
             await asyncio.wait({fut}, timeout=1)
             if downloading and not fut.done():
                 if model_downloaded(self.model_name):
                     downloading = False
-                    await self.set_state("loading")
+                    self.set_state("loading")
                 else:
                     pct = min(99, int(100 * model_bytes_on_disk(self.model_name) / MODEL_BYTES[self.model_name]))
-                    await self.set_state("downloading", pct)
+                    self.set_state("downloading", pct)
         try:
             model = fut.result()
         except Exception as e:
             log(f"Model load failed: {e}", "error")
-            await self.emit({"type": "fatal", "msg": f"Model load failed: {e}"})
+            self.emit({"type": "fatal", "msg": f"Model load failed: {e}"})
             return
-        await self.set_state("ready")
-        recent = {}
+        self.set_state("ready")
+        prompt = hint_prompt(self.title.replace("_", " "))
         while True:
             item = await self.queue.get()
             if item is None:
                 break
             t0, audio = item
             self.backlog = self.queue.qsize() + 1
-            await self.emit({"type": "backlog", "n": self.backlog})
-            hints = {lang: hint_prompt(self.title.replace("_", " "), self.notes, recent.get(lang, ""))
-                     for lang in ("en", "hi")}
+            self.emit({"type": "backlog", "n": self.backlog})
             try:
-                segs, used = await loop.run_in_executor(None, transcribe, model, audio, self.lang, self.task, hints)
-            except Exception as e:
+                segs, _ = await loop.run_in_executor(None, transcribe, model, audio, self.lang, self.task, prompt)
+                for start, text in segs:
+                    if text == NOISE and self.last_noise_line:
+                        continue                # one noise marker per noisy stretch is enough
+                    self.last_noise_line = text == NOISE
+                    line = self.append_line(clock_text(self.started, t0 + start), "text", text)
+                    self.emit({"type": "line", **line})
+            except Exception as e:              # one bad chunk must never stop the rest
                 log(f"Transcription error: {e}", "error")
-                await self.emit({"type": "error", "msg": f"Transcription error: {e}"})
-                continue
-            for start, text in segs:
-                if text == NOISE and self.last_noise_line:
-                    continue                    # one noise marker per noisy stretch is enough
-                self.last_noise_line = text == NOISE
-                line = self.append_line(clock_text(self.started, t0 + start), "text", text)
-                await self.emit({"type": "line", **line})
-                if text != NOISE:
-                    recent[used] = (recent.get(used, "") + " " + text)[-200:]
+                self.emit({"type": "error", "msg": f"Transcription error: {e}"})
             self.backlog = self.queue.qsize()
-            await self.emit({"type": "backlog", "n": self.backlog})
+            self.emit({"type": "backlog", "n": self.backlog})
 
     async def no_audio_watchdog(self):
         await asyncio.sleep(NO_AUDIO_TIMEOUT_S)
         if not self.got_audio and not self.finishing:
             log("No audio arrived within 40 s, so the recording was stopped", "warn")
-            await self.emit({"type": "error", "msg": "No audio arrived, so the recording was stopped."})
-            await self.finish()
+            self.emit({"type": "error", "msg": "No audio arrived, so the recording was stopped."})
+            # finish() in its own task: it cancels this watchdog, which would otherwise cancel finish() halfway
+            asyncio.create_task(self.finish())
 
     async def finish(self):
-        """Transcribe what's left, save everything, end the session. Safe to call twice."""
+        """Transcribe what's left, save everything, end the session. Safe to call twice.
+        Whatever goes wrong on the way, the session always ends, so the page never stays on "Saving…"."""
         global session
         if self.finishing:
             return
         self.finishing = True
-        self.watchdog.cancel()
-        if self.producer:
-            try:
-                await self.producer.close()      # tells the Audio Bridge to stop recording
-            except Exception:
-                pass
-        for chunk in self.detector.flush():
-            self.queue.put_nowait(chunk)
-        self.queue.put_nowait(None)
-        await self.emit({"type": "status", "state": "finishing", "pct": 0})
-        await self.worker
-        try:
-            self.audio.close()
-        except Exception:
-            pass
-        sort_transcript(self.path, self.audio_start)
         file = self.file
-        if not self.lines and self.audio.seconds < 5:
-            for p in related_paths(self.file):   # nothing was recorded: don't leave empty files
-                if os.path.exists(p):
-                    os.remove(p)
-            file = None
-        session = None
-        log(f"Recording saved: {len(self.lines)} lines, {self.audio.seconds / 60:.1f} min of audio" if file
-            else "Recording ended with nothing said, so nothing was saved")
-        await self.emit({"type": "done", "file": file})
-        for ws in list(self.listeners):
+        try:
+            self.watchdog.cancel()
+            if self.producer:
+                try:
+                    await self.producer.close()  # tells the Audio Bridge to stop recording
+                except Exception:
+                    pass
+            for chunk in self.detector.flush():
+                self.queue.put_nowait(chunk)
+            self.queue.put_nowait(None)
+            self.emit({"type": "status", "state": "finishing", "pct": 0})
             try:
-                await ws.close()
+                await self.worker
+            except Exception as e:
+                log(f"Transcription stopped early: {e}", "error")
+            try:
+                self.audio.close()
             except Exception:
                 pass
+            sort_transcript(self.path, self.audio_start)
+            if not self.lines and self.audio.seconds < 5:
+                for p in related_paths(self.file):   # nothing was recorded: don't leave empty files
+                    if os.path.exists(p):
+                        os.remove(p)
+                file = None
+        except Exception as e:
+            log(f"Problem while saving the recording: {e}", "error")
+        finally:
+            session = None
+            model_finished()
+            log(f"Recording saved: {len(self.lines)} lines, {self.audio.seconds / 60:.1f} min of audio" if file
+                else "Recording ended with nothing said, so nothing was saved")
+            self.emit({"type": "done", "file": file})
+            for q in list(self.listeners):
+                try:
+                    q.put_nowait(None)           # each page's sender closes its connection
+                except asyncio.QueueFull:
+                    pass
 
 
 @app.post("/api/session")
@@ -907,8 +986,8 @@ async def ws_audio(ws: WebSocket):
         s.producer = None
         if not s.finishing:
             log("The audio source disconnected; saving what was recorded", "warn")
-            await s.emit({"type": "source_lost"})   # the audio source stopped on its own
-            await s.finish()
+            s.emit({"type": "source_lost"})   # the audio source stopped on its own
+            asyncio.create_task(s.finish())
 
 
 @app.websocket("/ws/events")
@@ -921,15 +1000,29 @@ async def ws_events(ws: WebSocket):
         await ws.send_text(json.dumps({"type": "none"}))
         await ws.close()
         return
-    s.listeners.add(ws)
-    try:
-        await ws.send_text(json.dumps({"type": "snapshot", **s.info()}, ensure_ascii=False))
+    q = asyncio.Queue(maxsize=2000)
+    q.put_nowait(json.dumps({"type": "snapshot", **s.info()}, ensure_ascii=False))
+    s.listeners.add(q)                     # same moment as the snapshot, so no line is missed or doubled
+
+    async def send():
+        while (text := await q.get()) is not None:
+            await ws.send_text(text)
+
+    async def receive():
         while (await ws.receive())["type"] != "websocket.disconnect":
             pass
-    except Exception:
-        pass
+
+    tasks = [asyncio.create_task(send()), asyncio.create_task(receive())]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        s.listeners.discard(ws)
+        s.listeners.discard(q)
+        for t in tasks:
+            t.cancel()
+        try:
+            await ws.close()
+        except Exception:
+            pass
 
 
 # =====================================================================
@@ -966,8 +1059,7 @@ def run_import(upload_path, display_name, title, model_name, lang, task, tz_min)
         job.update(step="Transcribing", file=name)
         with _infer_lock:
             language = lang if lang in ("hi", "en") else pick_language(model, audio[:SR * 30])
-            segments, _ = model.transcribe(audio, language=language, task=task, beam_size=5, vad_filter=True,
-                                           word_timestamps=True, temperature=[0.0, 0.2, 0.4])
+            segments, _ = model.transcribe(audio, language=language, task=task, vad_filter=True, **CAREFUL)
             last_noise = False
             with open(path, "a", encoding="utf-8") as f:
                 for s in segments:
@@ -994,6 +1086,7 @@ def run_import(upload_path, display_name, title, model_name, lang, task, tz_min)
     finally:
         if os.path.exists(upload_path):
             os.remove(upload_path)
+        model_finished()
 
 
 @app.post("/api/import")

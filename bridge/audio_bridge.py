@@ -10,6 +10,7 @@ The page controls it through ws://127.0.0.1:8765/<command>:
   /start     start recording for a session        (?session=ID&mic=1)
   /devices   list the output devices, including ones plugged in just now
   /switch    record from another device            (?device=NAME)
+  /mic       turn the microphone on or off while recording   (?on=1 or ?on=0)
   /quit      close the bridge (refused while recording)
   /stats     this laptop's memory use, and the bridge's recent log messages
 
@@ -20,6 +21,7 @@ import asyncio
 import collections
 import ctypes
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -119,40 +121,87 @@ class Source:
             pass
 
 
+def device_of(name: str) -> str:
+    """'Headset (OnePlus Buds)' -> 'OnePlus Buds': the physical device an endpoint belongs to."""
+    m = re.search(r"\(([^()]*)\)", name.replace(" [Loopback]", ""))
+    return m[1].strip().lower() if m else ""
+
+
+def is_hands_free(mic: dict, outputs: list) -> bool:
+    """A Bluetooth headset's microphone. Opening it switches the headset into 'call' mode:
+    its stereo 'Headphones' output goes silent, so the user hears nothing and the recording
+    loses the meeting until the headset is reconnected. Windows lists such a mic at 8 or 16 kHz,
+    under the same device name as one of the outputs."""
+    return (int(mic["defaultSampleRate"]) <= 16000
+            and device_of(mic["name"]) in {device_of(o["name"]) for o in outputs})
+
+
+def pick_mic(pa):
+    """The default microphone, unless it is a Bluetooth headset's: then the laptop's own mic."""
+    wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+    devs = [pa.get_device_info_by_index(i) for i in range(pa.get_device_count())]
+    devs = [d for d in devs if d["hostApi"] == wasapi["index"] and not d.get("isLoopbackDevice")]
+    outputs = [d for d in devs if d["maxOutputChannels"] > 0]
+    mics = [d for d in devs if d["maxInputChannels"] > 0]
+    mics.sort(key=lambda d: d["index"] != wasapi["defaultInputDevice"])   # the default one first
+    for d in mics:
+        if not is_hands_free(d, outputs):
+            return d
+    return None
+
+
 class Capture:
     """The laptop's sound (and optionally the microphone), mixed into one 16 kHz stream."""
 
     def __init__(self, device_name=None, mic=False):
         self.pa = pyaudio.PyAudio()     # a fresh instance also sees devices plugged in since the last one
+        self.mic = None                 # the microphone Source, while it is on
         try:
             dev = self.pa.get_default_wasapi_loopback()
             for d in self.pa.get_loopback_device_info_generator():
                 if d["name"] == device_name:
                     dev = d
             self.name = dev["name"]
-            self.sources = [Source(self.pa, dev)]
-            if mic:
-                try:
-                    self.sources.append(Source(self.pa, self.pa.get_default_input_device_info()))
-                except Exception as e:
-                    log(f"Microphone not available: {e}", "warn")
+            self.sound = Source(self.pa, dev)
+            self.set_mic(mic)
         except Exception:
             self.pa.terminate()
             raise
 
+    def set_mic(self, on: bool) -> str:
+        """Opens or closes the microphone. Closed, it is fully released (a headset can leave call mode)."""
+        if on and not self.mic:
+            try:
+                dev = pick_mic(self.pa)
+                if not dev:
+                    log("No microphone to use (a Bluetooth headset's mic is skipped: it would mute your headphones)", "warn")
+                    return ""
+                self.mic = Source(self.pa, dev)
+                self.mic.name = dev["name"]
+                log(f"Microphone on: '{dev['name']}'")
+            except Exception as e:
+                log(f"Microphone not available: {e}", "warn")
+        elif not on and self.mic:
+            self.mic.close()
+            self.mic = None
+            log("Microphone off")
+        return self.mic.name if self.mic else ""
+
     def take(self, n: int) -> np.ndarray:
         out = np.zeros(n, dtype=np.float32)
-        for src in self.sources:
-            x = src.take(n)
-            out[:len(x)] += x               # Windows sends nothing while nothing plays: that stays silence
+        for src in (self.sound, self.mic):
+            if src:
+                x = src.take(n)
+                out[:len(x)] += x           # Windows sends nothing while nothing plays: that stays silence
         return np.clip(out, -1, 1)
 
     def alive(self) -> bool:
-        return self.sources[0].stream.is_active()
+        return self.sound.stream.is_active()
 
     def close(self):
-        for src in self.sources:
-            src.close()
+        for src in (self.sound, self.mic):
+            if src:
+                src.close()
         self.pa.terminate()
 
 
@@ -172,9 +221,40 @@ def list_devices_fresh() -> dict:
     return json.loads(r.stdout)
 
 
+class WAVECAPS(ctypes.Structure):   # WAVEOUTCAPSW and WAVEINCAPSW share these first fields
+    _fields_ = [("wMid", ctypes.c_ushort), ("wPid", ctypes.c_ushort), ("vDriverVersion", ctypes.c_uint),
+                ("szPname", ctypes.c_wchar * 32), ("dwFormats", ctypes.c_ulong), ("wChannels", ctypes.c_ushort),
+                ("wReserved1", ctypes.c_ushort), ("dwSupport", ctypes.c_ulong)]
+
+
+def devices_signature() -> tuple:
+    """The names of all sound devices, read straight from Windows in microseconds. Listing devices
+    the full way starts a new process (and briefly wakes every device, which can make Bluetooth
+    headphones stutter), so that only happens when this signature changes."""
+    winmm, names = ctypes.windll.winmm, []
+    for count, caps in ((winmm.waveOutGetNumDevs, winmm.waveOutGetDevCapsW),
+                        (winmm.waveInGetNumDevs, winmm.waveInGetDevCapsW)):
+        for i in range(count()):
+            c = WAVECAPS()
+            if caps(i, ctypes.byref(c), ctypes.sizeof(c)) == 0:
+                names.append(c.szPname)
+    return tuple(names)
+
+
+_device_cache = {"sig": None, "list": None}
+
+
+def list_devices_cached() -> dict:
+    sig = devices_signature()
+    if sig != _device_cache["sig"] or not _device_cache["list"]:
+        _device_cache.update(list=list_devices_fresh(), sig=sig)
+    return _device_cache["list"]
+
+
 # ---------------------------------------------------------------- recording
 
-state = {"recording": False, "device": None, "lost": False, "switch_to": None}
+state = {"recording": False, "device": None, "lost": False, "switch_to": None,
+         "mic": False, "mic_name": "", "mic_to": None}
 
 
 async def record(session_id: str, mic: bool, started: asyncio.Future):
@@ -183,9 +263,10 @@ async def record(session_id: str, mic: bool, started: asyncio.Future):
     try:
         cap = Capture(None, mic)
         async with connect(APP_AUDIO_URL + session_id, max_size=None) as app:
-            state.update(recording=True, device=cap.name, lost=False)
+            state.update(recording=True, device=cap.name, lost=False, mic=bool(cap.mic),
+                         mic_name=cap.mic.name if cap.mic else "")
             started.set_result(None)
-            log(f"Recording from '{cap.name}'" + (" + microphone" if len(cap.sources) > 1 else ""))
+            log(f"Recording from '{cap.name}'" + (" + microphone" if cap.mic else ""))
             t0, sent = time.monotonic(), 0
             while True:
                 await asyncio.sleep(CHUNK_S)
@@ -193,11 +274,15 @@ async def record(session_id: str, mic: bool, started: asyncio.Future):
                     name, state["switch_to"] = state["switch_to"], None
                     cap.close()
                     try:
-                        cap = Capture(name, mic)
+                        cap = Capture(name, state["mic"])
                     except Exception:
-                        cap = Capture(None, mic)        # the device vanished: use the default one
+                        cap = Capture(None, state["mic"])   # the device vanished: use the default one
                     state.update(device=cap.name, lost=False)
                     log(f"Switched to '{cap.name}'")
+                if state["mic_to"] is not None:
+                    on, state["mic_to"] = state["mic_to"], None
+                    name = cap.set_mic(on)
+                    state.update(mic=bool(name), mic_name=name)
                 if not cap.alive() and not state["lost"]:
                     log(f"'{cap.name}' was disconnected", "warn")
                     state["lost"] = True                # unplugged: keep sending silence until switched
@@ -216,7 +301,7 @@ async def record(session_id: str, mic: bool, started: asyncio.Future):
     finally:
         if cap:
             cap.close()
-        state.update(recording=False, device=None, lost=False, switch_to=None)
+        state.update(recording=False, device=None, lost=False, switch_to=None, mic=False, mic_name="", mic_to=None)
         log("Recording finished. Waiting for the next Start")
 
 
@@ -229,7 +314,8 @@ async def handler(ws):
     url = urlsplit(ws.request.path)
     cmd = url.path.strip("/")
     q = {k: v[0] for k, v in parse_qs(url.query).items()}
-    status = {"ok": True, "recording": state["recording"], "device": state["device"], "lost": state["lost"]}
+    status = {"ok": True, "recording": state["recording"], "device": state["device"], "lost": state["lost"],
+              "mic": state["mic"], "mic_name": state["mic_name"]}
 
     if cmd in ("", "ping"):
         reply = status
@@ -240,12 +326,22 @@ async def handler(ws):
             started = asyncio.get_running_loop().create_future()
             asyncio.create_task(record(q.get("session", ""), q.get("mic") == "1", started))
             error = await started
-            reply = {"ok": not error, "error": error, "device": state["device"]}
+            reply = {"ok": not error, "error": error, "device": state["device"], "mic_name": state["mic_name"]}
     elif cmd == "devices":
         try:
-            reply = {**status, **(await asyncio.to_thread(list_devices_fresh))}
+            reply = {**status, **(await asyncio.to_thread(list_devices_cached))}
         except Exception as e:
             reply = {"ok": False, "error": f"Could not list devices: {e}"}
+    elif cmd == "mic":
+        if not state["recording"]:
+            reply = {"ok": False, "error": "Not recording"}
+        else:
+            state["mic_to"] = q.get("on") == "1"
+            for _ in range(30):
+                await asyncio.sleep(0.1)
+                if state["mic_to"] is None:
+                    break
+            reply = {"ok": True, "mic": state["mic"], "mic_name": state["mic_name"]}
     elif cmd == "switch":
         if not state["recording"]:
             reply = {"ok": False, "error": "Not recording"}

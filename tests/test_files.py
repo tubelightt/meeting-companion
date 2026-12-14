@@ -4,6 +4,7 @@ They run against temporary folders, never the real transcripts or recordings.
 Run inside the container:  docker compose exec meeting-companion python -m unittest discover tests
 """
 
+import asyncio
 import datetime as dt
 import json
 import os
@@ -167,6 +168,16 @@ class TextTests(unittest.TestCase):
         server.sort_transcript(path, "23:59:50")
         self.assertEqual(read(path).splitlines()[3:], ["[23:59:55] >> NOTE: before", "[00:00:05] after midnight"])
 
+    def test_segments_without_real_words_become_one_noise_marker(self):
+        word = types.SimpleNamespace(word=" ___", probability=0.1)
+        seg = types.SimpleNamespace(no_speech_prob=0.1, avg_logprob=-1.5, compression_ratio=1.0, words=[word, word], text=" ......")
+        self.assertEqual(server.segment_text(seg), server.NOISE)
+
+    def test_live_prompt_is_only_the_title(self):
+        self.assertEqual(server.hint_prompt("Kubernetes sync with Deepak"), "Glossary: Kubernetes sync with Deepak.")
+        self.assertEqual(server.hint_prompt(""), "")
+        self.assertFalse(server.LIVE["word_timestamps"])
+
 
 class PauseDetectorTests(unittest.TestCase):
     def test_short_sentences_are_grouped_into_one_chunk(self):
@@ -182,6 +193,49 @@ class PauseDetectorTests(unittest.TestCase):
         self.assertLess(len(chunks), 5)          # grouped, not one chunk per sentence
 
 
+class SessionTests(Base):
+    """A recording must always end, even if something fails on the way, so the page never hangs on "Saving…"."""
+
+    def make_session(self, worker):
+        async def run():
+            original = server.Session.run_worker
+            server.Session.run_worker = worker
+            try:
+                s = server.Session("small", "en", "transcribe", "Test", 0, "bridge")
+                server.session = s
+                q = asyncio.Queue(maxsize=10)
+                s.listeners.add(q)
+                await s.finish()
+                return s, [q.get_nowait() for _ in range(q.qsize())]
+            finally:
+                server.Session.run_worker = original
+        return asyncio.run(run())
+
+    def test_finish_ends_the_session_when_the_worker_crashed(self):
+        async def broken(self):
+            raise RuntimeError("boom")
+        _, sent = self.make_session(broken)
+        self.assertIsNone(server.session)
+        self.assertIn('"type": "done"', sent[-2])
+        self.assertIsNone(sent[-1])                       # tells the page's connection to close
+
+    def test_finish_waits_for_the_backlog(self):
+        async def worker(self):
+            while await self.queue.get() is not None:
+                pass
+        s, sent = self.make_session(worker)
+        self.assertIsNone(server.session)
+        self.assertTrue(s.finishing)
+
+    def test_a_full_page_queue_never_blocks(self):
+        async def run():
+            s = types.SimpleNamespace(listeners={asyncio.Queue(maxsize=1)})
+            for i in range(5):
+                server.Session.emit(s, {"n": i})          # returns at once, closes the stuck page
+            return s.listeners
+        self.assertEqual(asyncio.run(run()), set())
+
+
 class SecurityTests(unittest.TestCase):
     def test_only_this_laptops_pages(self):
         self.assertTrue(server.is_local("localhost:8000", "http://localhost:8000"))
@@ -189,6 +243,25 @@ class SecurityTests(unittest.TestCase):
         self.assertFalse(server.is_local("localhost:8000", "https://evil.example"))
         self.assertFalse(server.is_local("evil.example:8000", None))          # DNS rebinding
 
+
+
+class SpeedTests(Base):
+    def test_line_counts_are_cached_until_the_file_changes(self):
+        make_file()
+        self.assertEqual(server.list_transcripts()["files"][0]["lines"], 2)
+        with open(os.path.join(T, NAME), "a", encoding="utf-8") as f:
+            f.write("[10:00:09] Third line, written later.\n")
+        self.assertEqual(server.list_transcripts()["files"][0]["lines"], 3)
+
+    def test_listing_does_not_rewrite_the_library(self):
+        server.list_transcripts()
+        self.assertFalse(os.path.exists(server.LIBRARY_FILE))
+
+    def test_idle_model_is_unloaded(self):
+        server._models["small"] = object()
+        server._model_used = 0
+        server.unload_idle_model()
+        self.assertEqual(server._models, {})
 
 
 class MonitorTests(Base):

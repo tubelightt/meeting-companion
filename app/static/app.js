@@ -254,7 +254,8 @@ function showHelp() {
   dlg({ title: 'How to use Meeting Companion', cancel: '', html: `
     <p><b>Record a meeting:</b> press <b>New recording</b>, choose <i>Laptop audio</i> (everything this laptop plays) or
       <i>Share a tab</i>, then <b>Start recording</b>. Click Stop twice to finish.</p>
-    <p><b>During the meeting:</b> the star adds a bookmark; type a note and press Enter to add it to the transcript.</p>
+    <p><b>During the meeting:</b> the star adds a bookmark; type a note and press Enter to add it to the transcript.
+      The microphone button turns your own voice on or off (off when people in your room are already in the meeting).</p>
     <p><b>Your transcripts:</b> right-click one (or use its ⋯ button) to rename, move, share or delete it.
       Drag it onto a folder, or onto Trash. Click a sentence to hear that moment.</p>
     <p><b>Problems?</b> The status bar at the bottom shows whether the app and the Audio Bridge are running.
@@ -908,7 +909,7 @@ let models = [], phase = 'idle', sess = null, events = null, source = 'bridge';
 let liveLines = [], modelReady = false, pending = 0, startedAt = 0, lastSoundAt = 0, quietShown = false;
 let armed = false, armTimer, knownDevices = null, lostWarned = false, devicePoll = null;
 // only used when sharing a tab: the page itself captures and sends the audio
-let audioWs = null, ctx = null, display = null, micStream = null, sendBuf = [], sendLen = 0;
+let audioWs = null, ctx = null, display = null, micStream = null, micSource = null, shareNode = null, sendBuf = [], sendLen = 0;
 
 const recording = () => phase === 'starting' || phase === 'recording';
 
@@ -984,7 +985,9 @@ function showPending() {
   if (!show) { if (el) el.remove(); return; }
   if (!el) { el = document.createElement('p'); el.id = 'pendingLine'; el.className = 'pending'; }
   $('tx').append(el);   // always last
-  el.textContent = phase === 'finishing' ? 'Transcribing the last part…' : 'Transcribing…';
+  el.textContent = phase === 'finishing'
+    ? (pending > 1 ? `Transcribing the last part: ${plural(pending, 'chunk')} left (about ${Math.ceil(pending * 12 / 60)} min)…` : 'Transcribing the last part…')
+    : 'Transcribing…';
 }
 
 function addLiveLine(raw) {
@@ -1010,6 +1013,7 @@ function updateListen() {
 function resetSession() {
   sess = null; liveLines = []; modelReady = false; pending = 0; quietShown = false;
   knownDevices = null; lostWarned = false;
+  setMicButton(false);
   for (const k of ['audio', 'model', 'listen', 'save']) setStep(k, 'wait');
   $('tx').innerHTML = EMPTY; notice('');
 }
@@ -1057,7 +1061,10 @@ function onEvent(m) {
     $('level').style.width = Math.min(100, m.v * 400) + '%';
     if (m.v > 0.006) lastSoundAt = Date.now();
   }
-  else if (m.type === 'backlog') { pending = m.n; updateListen(); showPending(); }
+  else if (m.type === 'backlog') {
+    pending = m.n; updateListen(); showPending();
+    if (phase === 'finishing') setStep('save', 'active', pending > 1 ? `Transcribing what’s left (${plural(pending, 'chunk')}), then saving…` : 'Transcribing the last part, then saving…', 'indet');
+  }
   else if (m.type === 'line') addLiveLine(m);
   else if (m.type === 'error') notice(m.msg, 'warn');
   else if (m.type === 'fatal') {
@@ -1079,14 +1086,17 @@ function onEvent(m) {
 
 // Show a session that is already running (just started, or the page was reopened).
 function joinSession(s) {
-  const fresh = phase === 'idle';
+  // started on this page: keep what start() already showed (device, mic); otherwise set up from scratch
+  const ours = sess && sess.id === s.id;
+  const fresh = phase === 'idle' && !ours;
   sess = s; source = s.source;
   if (fresh) {
     resetSession(); sess = s; $('tx').innerHTML = '';
     $('title').value = s.title.replace(/_/g, ' ');
     setStep('audio', 'done', source === 'bridge' ? 'Laptop audio (Audio Bridge)' : 'Shared tab');
-    showView('live');
+    if (source === 'bridge') bridgeCmd('ping', 1500).then(b => b && setMicButton(b.mic));
   }
+  if (phase === 'idle') showView('live');
   startedAt = Date.now() - s.elapsed * 1000; lastSoundAt = Date.now();
   liveLines = []; $('tx').innerHTML = '';
   for (const l of s.lines) addLiveLine(l);
@@ -1155,11 +1165,14 @@ async function start() {
     bridgeUp = true;
     const r = await bridgeCmd(`start?session=${enc(s.id)}&mic=${$('mic').checked ? 1 : 0}`, 15000);
     if (!r || !r.ok) return abort('The Audio Bridge could not start recording: ' + ((r && r.error) || 'no answer'), true);
-    setStep('audio', 'done', 'Laptop audio: ' + deviceLabel(r.device) + ($('mic').checked ? ' + your mic' : ''));
+    setStep('audio', 'done', 'Laptop audio: ' + deviceLabel(r.device) + (r.mic_name ? ' + mic: ' + r.mic_name : ''));
+    if ($('mic').checked && !r.mic_name) notice('No microphone could be used, so only the laptop’s sound is recorded. (A Bluetooth headset’s mic is skipped on purpose: it would mute your headphones.)', 'warn');
+    setMicButton(!!r.mic_name);
   } else {
     try { await startShareAudio(s.id); }
     catch (e) { return abort('Could not start audio capture: ' + e.message, true); }
     setStep('audio', 'done', 'Shared tab' + (micStream ? ' + your mic' : ''));
+    setMicButton(!!micStream);
   }
   phase = 'idle';          // joinSession() takes it from here, with the server's snapshot
   openEvents();
@@ -1202,6 +1215,33 @@ $('noteInput').onkeydown = async e => {
   if (await addMark('note', $('noteInput').value)) $('noteInput').value = '';
 };
 
+// ---- your microphone, on or off during the recording ----
+// Off when others in the same room are already in the meeting: their voices would be recorded twice.
+
+function setMicButton(on) {
+  const b = $('micBtn');
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.title = on ? 'Your microphone is on. Click to stop recording your voice.' : 'Your microphone is off. Click to record your voice too.';
+  b.setAttribute('aria-label', on ? 'Turn microphone off' : 'Turn microphone on');
+}
+
+$('micBtn').onclick = async () => {
+  if (phase !== 'recording') return;
+  const on = $('micBtn').getAttribute('aria-pressed') !== 'true';
+  $('micBtn').disabled = true;
+  try {
+    if (source === 'bridge') {
+      const r = await bridgeCmd('mic?on=' + (on ? 1 : 0), 6000);
+      if (!r || !r.ok) return toast('Could not switch the microphone');
+      setMicButton(r.mic);
+      toast(r.mic ? 'Microphone on: ' + r.mic_name : on ? 'No microphone could be used (a Bluetooth headset’s mic is skipped: it would mute your headphones)' : 'Microphone off');
+    } else {
+      setMicButton(await setShareMic(on));
+      toast(micStream ? 'Microphone on' : on ? 'Your microphone isn’t available' : 'Microphone off');
+    }
+  } finally { $('micBtn').disabled = false; }
+};
+
 // ---- audio devices (Laptop audio only) ----
 
 const deviceLabel = n => (n || 'default device').replace(/\s*\[Loopback\]$/, '');
@@ -1220,7 +1260,9 @@ async function pollDevices() {
   }
   const added = knownDevices ? d.devices.filter(n => !knownDevices.has(n)) : [];
   knownDevices = new Set(d.devices);
-  if (d.lost && !lostWarned) {
+  setMicButton(d.mic);
+  // a device that vanished from the list is gone too, even if Windows hasn't ended its stream yet
+  if ((d.lost || (d.device && !d.devices.includes(d.device))) && !lostWarned) {
     lostWarned = true; cue();
     const other = d.devices.find(n => n !== d.device) || d.default;
     const ok = await dlg({ title: 'Your audio device was disconnected',
@@ -1264,18 +1306,29 @@ async function startShareAudio(sessionId) {
   const node = new AudioWorkletNode(ctx, 'cap');
   ctx.createMediaStreamSource(new MediaStream(display.getAudioTracks())).connect(node);
   display.getTracks().forEach(t => t.onended = () => phase === 'recording' && stop());
-  if ($('mic').checked) {
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-      ctx.createMediaStreamSource(micStream).connect(node);
-    } catch (e) { notice('Your microphone isn’t available, so only the meeting audio is recorded.', 'warn'); }
-  }
+  shareNode = node;
+  if ($('mic').checked && !await setShareMic(true)) notice('Your microphone isn’t available, so only the meeting audio is recorded.', 'warn');
   const mute = ctx.createGain(); mute.gain.value = 0; node.connect(mute).connect(ctx.destination);
   audioWs = new WebSocket(`ws://${location.host}/ws/audio?session=${enc(sessionId)}`);
   audioWs.binaryType = 'arraybuffer';
   await new Promise((res, rej) => { audioWs.onopen = res; audioWs.onerror = () => rej(new Error('the server refused the audio')); });
   sendBuf = []; sendLen = 0;
   node.port.onmessage = e => { sendBuf.push(e.data); sendLen += e.data.length; if (sendLen >= 1600) flushShareAudio(); };
+}
+
+// Opens or fully closes the microphone (closed, the browser releases it). Returns whether it is on.
+async function setShareMic(on) {
+  if (on && !micStream && ctx && shareNode) {
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      micSource = ctx.createMediaStreamSource(micStream); micSource.connect(shareNode);
+    } catch (e) { micStream = micSource = null; }
+  } else if (!on && micStream) {
+    if (micSource) micSource.disconnect();
+    micStream.getTracks().forEach(t => t.stop());
+    micStream = micSource = null;
+  }
+  return !!micStream;
 }
 
 function flushShareAudio() {
@@ -1290,7 +1343,7 @@ function cleanupShare() {
   if (micStream) micStream.getTracks().forEach(t => t.stop());
   if (ctx && ctx.state !== 'closed') ctx.close();
   if (audioWs) { audioWs.onerror = null; audioWs.close(); }
-  display = micStream = ctx = audioWs = null;
+  display = micStream = micSource = shareNode = ctx = audioWs = null;
 }
 
 // ---- once a second: clock, stats, "no sound" warning ----
